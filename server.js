@@ -2161,7 +2161,7 @@ app.post('/api/subscriptions/:id/allocate', async (req, res) => {
       claimedCredentials: maySeeCreds ? slotCredentials(updated, accountId, screenId) : BLANK_CREDENTIALS
     });
   } catch (err) {
-    console.error('POST /api/subscriptions/:id/allocate failed:', err.message, JSON.stringify(redact(req.body)));
+  console.error('POST /api/subscriptions/:id/allocate failed:', err.message, JSON.stringify(req.body));
     console.error('[500]', (res.req && res.req.method) || 'REQ', (res.req && res.req.originalUrl) || '', err);
     res.status(500).json({ error: 'Something went wrong' });
   }
