@@ -8,7 +8,7 @@ const envFile = path.join(__dirname, ".env");
 if (fs.existsSync(envFile)) process.loadEnvFile(envFile);
 
 const express = require("express");
-const {api, cleanupExpiredCustomersScheduled} = require("./index");
+const {api, cleanupExpiredCustomersScheduled} = require("./functions/index");
 
 const server = express();
 server.disable("x-powered-by");
