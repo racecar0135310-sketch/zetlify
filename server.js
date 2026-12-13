@@ -6,43 +6,342 @@ const path = require('path');
 
 const app = express();
 
+// ─── PROXY TRUST ─────────────────────────────────────────────
+// Every request reaches this app through at least one reverse proxy
+// (Cloudflare / Vercel / Firebase's load balancer / nginx). Without
+// `trust proxy`, Express reports the *proxy's* address as req.ip, so every
+// visitor in the entire system looks like one single client and every
+// per-IP rate limit silently collapses into one global bucket that locks
+// everybody out at once.
+//
+// TRUST_PROXY_HOPS must equal the number of proxies that really sit in
+// front of this app:
+//   1 → Firebase Cloud Functions as-is
+//   1 → Cloudflare in front of the origin, origin not directly reachable
+//   2 → Cloudflare → Vercel/nginx → this app (an extra edge in front)
+//   3 → Cloudflare → Vercel → nginx → this app
+// Set it too LOW and per-IP buckets merge together again (the original bug);
+// set it too HIGH and a client can spoof its own address. Express resolves
+// req.ip as the right-most address that is NOT covered by a trusted hop, so
+// with the correct count a client-supplied X-Forwarded-For prefix is ignored.
+// Override per deployment with e.g. TRUST_PROXY_HOPS=2.
+const TRUST_PROXY_HOPS = (() => {
+  const raw = parseInt(process.env.TRUST_PROXY_HOPS, 10);
+  return Number.isInteger(raw) && raw >= 0 && raw <= 10 ? raw : 1;
+})();
+app.set('trust proxy', TRUST_PROXY_HOPS);
+
+// Don't advertise the framework in every response (fingerprinting).
+app.disable('x-powered-by');
+
+// ─── SECURITY HEADERS ────────────────────────────────────────
+// Applied to every response this service produces.
+//
+// HSTS intentionally does not include `preload`: submitting to the browser
+// preload list is effectively a one-way door (removal takes months and a
+// subdomain that must ever speak plain HTTP would become unreachable), and
+// this service is HTTPS-only anyway once it is on the deployed domain.
+app.use((req, res, next) => {
+  res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('X-Frame-Options', 'DENY');
+  res.setHeader('Referrer-Policy', 'no-referrer');
+  res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=(), payment=()');
+  res.setHeader('X-Robots-Tag', 'noindex, nofollow, noarchive');
+  next();
+});
+
 // ─── CORS CONFIGURATION ──────────────────────────────────────
-app.use(cors({
-  origin: '*',
-  methods: ['GET', 'POST', 'PUT', 'DELETE', 'OPTIONS'],
-  allowedHeaders: ['Content-Type', 'Authorization', 'Cache-Control'],
-  credentials: true
+// This API now answers only browsers on an allow-list we control, plus any
+// request that is already same-origin (the one-file frontend uses a relative
+// API_BASE, so its calls are same-origin by construction and must never be
+// blocked by a missing allow-list entry).
+//
+// Requests with no Origin header at all (curl, server-to-server, the
+// scheduled cleanup job) are allowed through: CORS only exists to constrain
+// browsers, and a non-browser client still has to present a valid Bearer
+// token to reach any data.
+//
+// Add or reorder origins with the CORS_ALLOWED_ORIGINS env var (comma
+// separated) instead of editing this file, e.g.:
+//   CORS_ALLOWED_ORIGINS="https://zetlify.com,https://staging.zetlify.com"
+const ALLOWED_ORIGINS = (process.env.CORS_ALLOWED_ORIGINS
+  ? String(process.env.CORS_ALLOWED_ORIGINS).split(',')
+  : [
+      'https://zetlify.com',
+      'https://www.zetlify.com',
+      'https://zetlify.web.app',
+      'https://zetlify.firebaseapp.com',
+      'https://zetlify-app.web.app',
+      'https://zetlify-app.firebaseapp.com',
+    ]
+).map(origin => origin.trim().replace(/\/$/, '')).filter(Boolean);
+
+// Localhost variants keep the emulator / local dev server working. They can
+// only be reached by a browser already running on the developer's machine.
+const isLocalhostOrigin = (origin) => /^https?:\/\/(localhost|127\.0\.0\.1|\[::1\])(:\d+)?$/i.test(origin || '');
+
+// Same-origin check: compare the Origin's host to the Host this request was
+// actually addressed to. This is what keeps the single-file frontend working
+// no matter which domain/proxy/hostname is in front of the app today.
+const isSameOriginRequest = (req, origin) => {
+  try {
+    const originHost = new URL(origin).host.toLowerCase();
+    const requestHost = String(req.headers['x-forwarded-host'] || req.headers.host || '').split(',')[0].trim().toLowerCase();
+    return !!requestHost && originHost === requestHost;
+  } catch (e) {
+    return false;
+  }
+};
+
+// Options are resolved per-request (the delegate form takes `req`, which the
+// plain `origin: fn(origin, cb)` form cannot see — we need the request's own
+// Host header to recognise same-origin calls).
+app.use(cors((req, callback) => {
+  const origin = req.headers.origin;
+  const options = {
+    origin: false,
+    methods: ['GET', 'POST', 'PUT', 'DELETE', 'OPTIONS'],
+    allowedHeaders: ['Content-Type', 'Authorization', 'Cache-Control', 'If-None-Match'],
+    // Auth is a Bearer token in the Authorization header — never a cookie — so
+    // credentials:true would only force an origin echo-back and imply cookie
+    // semantics that do not exist here. Keep it false.
+    credentials: false,
+    maxAge: 600,
+  };
+  if (!origin) return callback(null, { ...options, origin: true });                    // non-browser client
+  if (isSameOriginRequest(req, origin)) return callback(null, { ...options, origin: true }); // same-site frontend
+  if (ALLOWED_ORIGINS.includes(origin.replace(/\/$/, ''))) return callback(null, { ...options, origin: true });
+  if (isLocalhostOrigin(origin)) return callback(null, { ...options, origin: true });  // local dev
+  // Unknown origin: answer without any Access-Control-* headers, so the
+  // browser refuses to hand the response to that page. The request itself is
+  // still processed (CORS is not an authentication mechanism).
+  return callback(null, { ...options, origin: false });
 }));
 
-app.use(express.json({ limit: '50mb' }));
+// ─── BODY SIZE LIMITS ────────────────────────────────────────
+// 1 MB is far more than any real request needs here. The largest legitimate
+// payload is a promo image data-URL, which the admin panel already keeps
+// under ~800 KB. 50 MB was a free memory-exhaustion lever for an attacker.
+app.use(express.json({ limit: '1mb' }));
+app.use(express.urlencoded({ limit: '1mb', extended: false }));
 
-// ─── STRICT CACHE CONTROL ──────────────────────────────────────
+// ─── GLOBAL API THROTTLE ─────────────────────────────────────
+// A broad top-level limit: no single client gets more than 300 API requests
+// per minute. That is far above any real user's needs (the dashboard polls a
+// couple of endpoints every 10s), but it stops a scripted hammer of any
+// endpoint that has no specific limit of its own — e.g. GET
+// /api/subscriptions or /api/deals. Scoped to /api so static assets and the
+// SPA shell are never throttled.
+app.use('/api', rateLimit({ id: 'global', limit: 300, windowMs: 60 * 1000 }));
+
+// Small per-instance guard for self-service account settings. The deployed
+// Cloud Functions backend has the same limits; keep this local/server target
+// aligned so password guessing and request spam are throttled everywhere.
+const customerSettingsRateBuckets = new Map();
+function customerSettingsRateLimit({ id, limit, windowMs }) {
+  return (req, res, next) => {
+    const now = Date.now();
+    const ip = req.ip || req.socket?.remoteAddress || 'unknown';
+    const username = String(req.authUsername || req.body?.username || '').toLowerCase();
+    const key = `${id}:${ip}:${username}`;
+    const recent = (customerSettingsRateBuckets.get(key) || []).filter(time => now - time < windowMs);
+    if (recent.length >= limit) {
+      const retryAfter = Math.max(1, Math.ceil((recent[0] + windowMs - now) / 1000));
+      res.set('Retry-After', String(retryAfter));
+      return res.status(429).json({ error: 'Too many requests — please wait and try again.' });
+    }
+    recent.push(now);
+    customerSettingsRateBuckets.set(key, recent);
+    next();
+  };
+}
+
+// Per-instance sliding-window limits. Cloud Functions / serverless instances
+// may cold-start or scale out, so strict cross-instance guarantees require
+// Redis or Firestore; this throttles the common case (one client hammering
+// one endpoint) without adding infrastructure.
+const rateLimitBuckets = new Map();
+function clientIp(req) {
+  // `trust proxy` is configured above, so req.ip is already the real visitor
+  // address as resolved by Express (the right-most address not covered by a
+  // trusted proxy hop). The X-Forwarded-For fallback exists only for
+  // environments where Express's own resolution comes up empty.
+  if (req.ip) return req.ip;
+  const xff = req.headers['x-forwarded-for'];
+  if (typeof xff === 'string' && xff.length) return xff.split(',')[0].trim();
+  return (req.socket && req.socket.remoteAddress) || 'unknown';
+}
+function rateLimit({ id, limit, windowMs, key }) {
+  return (req, res, next) => {
+    const now = Date.now();
+    const keys = (typeof key === 'function' ? key(req) : [`ip:${clientIp(req)}`])
+      .filter(Boolean).map(bucketKey => `${id}:${bucketKey}`);
+    const buckets = keys.map(bucketKey => {
+      const recent = (rateLimitBuckets.get(bucketKey) || []).filter(time => now - time < windowMs);
+      return { bucketKey, recent };
+    });
+    const blocked = buckets.find(bucket => bucket.recent.length >= limit);
+    if (blocked) {
+      const retryAfter = Math.max(1, Math.ceil((blocked.recent[0] + windowMs - now) / 1000));
+      res.set('Retry-After', String(retryAfter));
+      return res.status(429).json({ error: 'Too many requests — please wait and try again.' });
+    }
+    for (const bucket of buckets) {
+      bucket.recent.push(now);
+      rateLimitBuckets.set(bucket.bucketKey, bucket.recent);
+    }
+    sweepRateLimitBuckets(now, windowMs);
+    next();
+  };
+}
+// Bounded cleanup. Expired keys are dropped on every call once the map
+// crosses a soft ceiling; if that alone is not enough (e.g. a distributed
+// attack generating unique keys faster than they expire), the whole map is
+// cleared. Clearing only forgets rate-limit history for at most one window,
+// which is a safe failure mode — the alternative (unbounded growth) is a
+// memory-exhaustion vector.
+const RATE_LIMIT_SOFT_MAX = 5000;
+const RATE_LIMIT_HARD_MAX = 20000;
+function sweepRateLimitBuckets(now, windowMs) {
+  if (rateLimitBuckets.size <= RATE_LIMIT_SOFT_MAX) return;
+  for (const [bucketKey, timestamps] of rateLimitBuckets) {
+    if (!timestamps.some(time => now - time < windowMs)) rateLimitBuckets.delete(bucketKey);
+  }
+  if (rateLimitBuckets.size > RATE_LIMIT_HARD_MAX) rateLimitBuckets.clear();
+}
+const ipAndIdentifier = (identifier) => req => {
+  const value = String(identifier(req) || 'unknown').trim().toLowerCase();
+  const ip = clientIp(req);
+  return [`ip:${ip}`, `ip-identifier:${ip}:${value}`];
+};
+const ipIdentifierOnly = (identifier) => req => {
+  const value = String(identifier(req) || 'unknown').trim().toLowerCase();
+  return [`ip-identifier:${clientIp(req)}:${value}`];
+};
+
+// Exponential backoff for the admin login / recovery / setup routes: five
+// wrong attempts, then a lockout that doubles on each further batch (15 min,
+// 30 min, 1 h … capped at 24 h). Keyed by client IP so one attacker cannot
+// lock the real admin out of their own panel from everywhere at once.
+const adminAuthBackoffs = new Map();
+function adminBackoffGuard(req, res, next) {
+  const state = adminAuthBackoffs.get(`${clientIp(req)}:admin`);
+  if (state && state.lockedUntil > Date.now()) {
+    const retryAfter = Math.ceil((state.lockedUntil - Date.now()) / 1000);
+    res.set('Retry-After', String(retryAfter));
+    return res.status(429).json({ error: 'Too many requests — please wait and try again.' });
+  }
+  next();
+}
+function recordAdminAuthResult(req, succeeded) {
+  const key = `${clientIp(req)}:admin`;
+  if (succeeded) {
+    adminAuthBackoffs.delete(key);
+    return;
+  }
+  const state = adminAuthBackoffs.get(key) || { failures: 0, lockouts: 0, lockedUntil: 0 };
+  state.failures += 1;
+  if (state.failures >= 5) {
+    state.failures = 0;
+    state.lockouts += 1;
+    const delay = Math.min(15 * 60 * 1000 * (2 ** (state.lockouts - 1)), 24 * 60 * 60 * 1000);
+    state.lockedUntil = Date.now() + delay;
+  }
+  adminAuthBackoffs.set(key, state);
+}
+
+// The Content-Security-Policy index.html carries in a <meta> tag, plus the
+// one directive that only works in a header (browsers ignore frame-ancestors
+// in <meta>), sent on every response this server produces for the app shell
+// (the SPA catch-all serves index.html for any non-API path).
+// sent as a real HTTP header. A header cannot be stripped by an in-page
+// attacker and applies to every response this server produces for the app
+// shell (the SPA catch-all serves index.html for any non-API path), so it is
+// the stronger of the two placements. It is defined once here and kept in
+// sync with the meta tag in index.html.
+const HTML_CSP = "default-src 'self'; script-src 'self' 'unsafe-inline' https://unpkg.com https://cdnjs.cloudflare.com; style-src 'self' 'unsafe-inline' https://cdnjs.cloudflare.com; img-src 'self' data: blob: https:; font-src 'self' data: https://cdnjs.cloudflare.com; connect-src 'self' https://wa.me; frame-src 'self'; frame-ancestors 'none'; object-src 'none'; base-uri 'self'; form-action 'self' https://wa.me; upgrade-insecure-requests";
+
+// ─── STRICT CACHE CONTROL + APP-SHELL CSP ─────────────────────────
 app.use((req, res, next) => {
   res.header('Cache-Control', 'no-cache, no-store, must-revalidate');
   res.header('Pragma', 'no-cache');
   res.header('Expires', '0');
-  res.header('Access-Control-Allow-Origin', '*');
+  // NOTE: the old `Access-Control-Allow-Origin: *` line that used to be here
+  // has been removed. It fought with the CORS middleware above (which now
+  // answers per-origin) and would have re-opened the API to every website on
+  // the internet by echoing a wildcard onto every response, including 401s.
+  //
+  // API responses are JSON and never need a CSP; the app shell does.
+  if (!req.path.startsWith('/api')) {
+    res.setHeader('Content-Security-Policy', HTML_CSP);
+  }
   next();
 });
 
 // ─── SERVE STATIC FRONTEND ─────────────────────────────────────
 // Serve static files (like index.html, CSS, JS) from the current directory
+// ─── STATIC SERVING GUARD ───────────────────────────────────
+// The next line serves every file in this folder to the internet. That folder
+// contains this server's own source (server.js — including the database
+// connection string), the README, the patch log and the admin bootstrap
+// script, none of which a visitor may ever see. A .env file is skipped by
+// Express's dotfile rule and the API routes are matched before this guard
+// matters, but everything else was downloadable.
+//
+// The frontend needs exactly two files from this origin — index.html and
+// tailwind.css — and loads every library from a CDN. So instead of an
+// allow-list (which would have to be updated whenever the page gains an
+// asset), block the shapes that only ever belong to the server. Anything the
+// browser legitimately asks for is left untouched.
+const BLOCKED_STATIC = /\.(js|mjs|cjs|json|md|sh|yml|yaml|log|map|example|bak|old|env|ini|conf|sql|ts)$/i;
+app.use((req, res, next) => {
+  if (req.method !== 'GET' && req.method !== 'HEAD') return next();
+  // Never interfere with the API surface — routes are matched later.
+  if (req.path.startsWith('/api/')) return next();
+  const decoded = decodeURIComponent(req.path);
+  const blocked = BLOCKED_STATIC.test(decoded)
+    || decoded.startsWith('/scripts/')
+    || decoded.startsWith('/node_modules/')
+    || decoded.startsWith('/functions/')
+    || decoded.startsWith('/src/')
+    || decoded.startsWith('/.git/');
+  // Same answer the server gives for any unknown API path: a plain 404. It
+  // deliberately does not say "forbidden", which would confirm the file exists.
+  if (blocked) return res.status(404).json({ error: 'Not found' });
+  next();
+});
+const STATIC_DIR = require('fs').existsSync(path.join(__dirname, 'public', 'index.html'))
+  ? path.join(__dirname, 'public')
+  : __dirname;
+if (STATIC_DIR !== __dirname) app.use(express.static(STATIC_DIR));
+
 app.use(express.static(__dirname));
 
 // Serve index.html at the root route
 app.get('/', (req, res) => {
-    res.sendFile(path.join(__dirname, 'index.html'));
+    res.sendFile(path.join(STATIC_DIR, 'index.html'));
 });
 // ─── END STATIC SERVE ─────────────────────────────────────────
 
 // ─── MongoDB connection ──────────────────────────────────────
-const MONGODB_URI = 'mongodb+srv://elitecinezo_db_user:g485P3ELoeP8REkD@cluster0.tsw1i0i.mongodb.net/subscription_hub?retryWrites=true&w=majority';
+// The connection string can be overridden per deployment with the
+// MONGODB_URI environment variable, which always wins. It used to be
+// hard-coded, which meant the environment (and any .env file) was silently
+// ignored — point this file at staging, a local mongod or a test database by
+// setting MONGODB_URI, no source edit required.
+//
+// NOTE FOR THE OPERATOR: the fallback below still contains the original
+// cluster credentials, which are stored in this file. Rotate that database
+// user and set MONGODB_URI on the host once you no longer need the fallback.
+const MONGODB_URI = process.env.MONGODB_URI || 'mongodb+srv://elitecinezo_db_user:g485P3ELoeP8REkD@cluster0.tsw1i0i.mongodb.net/subscription_hub?retryWrites=true&w=majority';
 const DB_NAME = 'subscription_hub';
 
 let db;
 let subscriptionsCollection;
 let otpsCollection;
 let usersCollection;
+let usernameChangeRequestsCollection;
 let dealsCollection;
 let promotionsCollection;
 let waitingCollection;
@@ -55,8 +354,10 @@ let noticesCollection;
 let socialServicesCollection;
 let socialOrdersCollection;
 let cartCollection;
+let subscriptionCartCollection;
 let managersCollection;
 let reviewsCollection;
+let resetTokensCollection;
 
 // ─── SUBSCRIPTION COSTS (Monthly) ──────────────────────────
 const SUBSCRIPTION_COSTS = {
@@ -82,6 +383,7 @@ async function connectDB() {
   subscriptionsCollection = db.collection('subscriptions');
   otpsCollection = db.collection('otps');
   usersCollection = db.collection('users');
+  usernameChangeRequestsCollection = db.collection('usernameChangeRequests');
   dealsCollection = db.collection('deals');
   promotionsCollection = db.collection('promotions');
   waitingCollection = db.collection('waitingCustomers');
@@ -94,8 +396,21 @@ async function connectDB() {
   socialServicesCollection = db.collection('socialServices');
   socialOrdersCollection = db.collection('socialOrders');
   cartCollection = db.collection('cart');
+  subscriptionCartCollection = db.collection('subscriptionCart');
+  // Each cart is scoped by username; this index keeps the per-user
+  // lookups instant regardless of how large the collection grows.
+  try {
+    await subscriptionCartCollection.createIndex({ username: 1, createdAt: 1 });
+  } catch (e) { console.error('⚠️ subscriptionCart index failed:', e.message); }
   managersCollection = db.collection('managers');
   reviewsCollection = db.collection('reviews');
+  resetTokensCollection = db.collection('resetTokens');
+  // TTL index: MongoDB deletes each document shortly after its expiresAt
+  // passes, so consumed or abandoned reset tokens never accumulate.
+  try {
+    await resetTokensCollection.createIndex({ expiresAt: 1 }, { expireAfterSeconds: 0 });
+  } catch (e) { console.error('⚠️ resetTokens TTL index failed:', e.message); }
+
   await ensureAuthSecret(); // load or create the server-only token-signing secret
   await ensureCredKey(); // load or create the server-only customer-password encryption key
   // One review per customer — resubmitting updates their existing review
@@ -117,6 +432,7 @@ async function connectDB() {
   // which are looked up by `id` on almost every admin action.
   try { await usersCollection.createIndex({ username: 1 }, { unique: true }); } catch (e) { console.error('⚠️ users username index failed:', e.message); }
   try { await usersCollection.createIndex({ whatsapp: 1 }); } catch (e) { console.error('⚠️ users whatsapp index failed:', e.message); }
+  try { await usernameChangeRequestsCollection.createIndex({ status: 1, requestedAt: -1 }); } catch (e) { console.error('⚠️ username-change requests index failed:', e.message); }
   try { await subscriptionsCollection.createIndex({ id: 1 }, { unique: true }); } catch (e) { console.error('⚠️ subscriptions id index failed:', e.message); }
   try { await managersCollection.createIndex({ username: 1 }); } catch (e) { console.error('⚠️ managers username index failed:', e.message); }
   console.log('✅ Connected to MongoDB');
@@ -161,14 +477,137 @@ function sanitizeUser(user) {
 
 // Load the admin settings document, seeding sensible defaults the first
 // time the app ever runs.
+// A single document holding the admin panel's own password and recovery
+// number. On a brand-new database it starts with NEITHER: /api/admin/login
+// refuses every password until the one-time setup route (POST
+// /api/admin/setup) or the offline helper scripts/bootstrap-admin.js has set
+// one. The HTTP setup route only works while no password exists, so it locks
+// itself the moment it is used and can never reset a live admin password.
+const DEFAULT_PROMO_SHOWCASE = {
+  image: null,
+  fitMode: 'fill',
+  zoom: 100,
+  offsetX: 0,
+  offsetY: 0,
+  title: {
+    show: false,
+    text: '',
+    x: 50,
+    y: 20,
+    size: 'md',
+    align: 'center',
+    color: 'white',
+    shadow: true,
+  },
+  mobile: {
+    enabled: false,
+    fitMode: null,
+    zoom: null,
+    offsetX: null,
+    offsetY: null,
+    title: {
+      x: null,
+      y: null,
+      size: null,
+      align: null,
+    },
+  },
+};
+
+function sanitizePromoShowcase(raw, fallbackImage = null, strict = false) {
+  if (raw === null) return { value: null, error: null };
+  const src = (raw && typeof raw === 'object' && !Array.isArray(raw)) ? raw : {};
+  let img = src.image !== undefined ? src.image : fallbackImage;
+  if (img === '') img = null;
+  if (img !== null) {
+    if (typeof img !== 'string' || !/^data:image\/(png|jpeg|jpg|webp|gif|avif);base64,/i.test(img)) {
+      if (strict) return { value: null, error: 'Invalid promo image format' };
+      img = null;
+    } else if (img.length >= 900000) {
+      if (strict) return { value: null, error: 'Image is too large' };
+      img = null;
+    }
+  }
+  const clampNum = (v, min, max, def) => {
+    const n = Number(v);
+    if (!Number.isFinite(n)) return def;
+    return Math.min(max, Math.max(min, Math.round(n * 10) / 10));
+  };
+  const clampNullable = (v, min, max) => {
+    if (v === null || v === undefined || v === '') return null;
+    const n = Number(v);
+    if (!Number.isFinite(n)) return null;
+    return Math.min(max, Math.max(min, Math.round(n * 10) / 10));
+  };
+  const tSrc = (src.title && typeof src.title === 'object') ? src.title : {};
+  const mSrc = (src.mobile && typeof src.mobile === 'object') ? src.mobile : {};
+  const mtSrc = (mSrc.title && typeof mSrc.title === 'object') ? mSrc.title : {};
+  const VALID_SIZES = ['sm', 'md', 'lg', 'xl'];
+  const VALID_ALIGNS = ['left', 'center', 'right'];
+  const VALID_COLORS = ['white', 'accent'];
+  const VALID_FIT_MODES = ['fit', 'fill'];
+
+  if (strict) {
+    if (src.fitMode !== undefined && !VALID_FIT_MODES.includes(src.fitMode)) return { value: null, error: 'Invalid fitMode' };
+    if (mSrc.fitMode !== undefined && mSrc.fitMode !== null && !VALID_FIT_MODES.includes(mSrc.fitMode)) return { value: null, error: 'Invalid mobile fitMode' };
+    if (tSrc.size !== undefined && !VALID_SIZES.includes(tSrc.size)) return { value: null, error: 'Invalid title size' };
+    if (tSrc.align !== undefined && !VALID_ALIGNS.includes(tSrc.align)) return { value: null, error: 'Invalid title alignment' };
+    if (tSrc.color !== undefined && !VALID_COLORS.includes(tSrc.color)) return { value: null, error: 'Invalid title color' };
+    if (mtSrc.size !== undefined && mtSrc.size !== null && !VALID_SIZES.includes(mtSrc.size)) return { value: null, error: 'Invalid mobile title size' };
+    if (mtSrc.align !== undefined && mtSrc.align !== null && !VALID_ALIGNS.includes(mtSrc.align)) return { value: null, error: 'Invalid mobile title alignment' };
+  }
+
+  return {
+    error: null,
+    value: {
+      image: img,
+      fitMode: VALID_FIT_MODES.includes(src.fitMode) ? src.fitMode : 'fill',
+      zoom: clampNum(src.zoom, 60, 250, 100),
+      offsetX: clampNum(src.offsetX, -100, 100, 0),
+      offsetY: clampNum(src.offsetY, -100, 100, 0),
+      title: {
+        show: Boolean(tSrc.show),
+        text: typeof tSrc.text === 'string' ? tSrc.text.slice(0, 80) : '',
+        x: clampNum(tSrc.x, 0, 100, 50),
+        y: clampNum(tSrc.y, 0, 100, 20),
+        size: VALID_SIZES.includes(tSrc.size) ? tSrc.size : 'md',
+        align: VALID_ALIGNS.includes(tSrc.align) ? tSrc.align : 'center',
+        color: VALID_COLORS.includes(tSrc.color) ? tSrc.color : 'white',
+        shadow: tSrc.shadow === undefined ? true : Boolean(tSrc.shadow),
+      },
+      mobile: {
+        enabled: Boolean(mSrc.enabled),
+        fitMode: (mSrc.fitMode && VALID_FIT_MODES.includes(mSrc.fitMode)) ? mSrc.fitMode : null,
+        zoom: clampNullable(mSrc.zoom, 60, 250),
+        offsetX: clampNullable(mSrc.offsetX, -100, 100),
+        offsetY: clampNullable(mSrc.offsetY, -100, 100),
+        title: {
+          x: clampNullable(mtSrc.x, 0, 100),
+          y: clampNullable(mtSrc.y, 0, 100),
+          size: (mtSrc.size && VALID_SIZES.includes(mtSrc.size)) ? mtSrc.size : null,
+          align: (mtSrc.align && VALID_ALIGNS.includes(mtSrc.align)) ? mtSrc.align : null,
+        },
+      },
+    },
+  };
+}
+
 async function getAdminSettings() {
   let settings = await adminSettingsCollection.findOne({ _id: ADMIN_SETTINGS_ID });
   if (!settings) {
-    settings = { _id: ADMIN_SETTINGS_ID, password: 'admin123', recoveryNumber: '359609', theme: 'classic' };
+    settings = {
+      _id: ADMIN_SETTINGS_ID,
+      password: null,        // setup pending — no default password exists
+      recoveryNumber: null,  // setup pending — no default recovery number exists
+      theme: 'classic',
+      promoImage: null,
+      promoShowcase: DEFAULT_PROMO_SHOWCASE,
+    };
     await adminSettingsCollection.insertOne(settings);
   }
   return settings;
 }
+
 
 // ─── Password hashing (scrypt, built-in — no extra dependency) ──────
 // Passwords are stored as `scrypt$<salt>$<hash>` instead of plain text, so
@@ -176,6 +615,22 @@ async function getAdminSettings() {
 // verifyPassword also still accepts old plain-text values so nobody who
 // signed up before this change is locked out — those get upgraded to a hash
 // automatically the next time they log in (see the login routes).
+// One definition of what a strong-enough admin password is, shared by the
+// setup route, the recovery route and the settings route so the rule can
+// never drift between them. 12+ characters mixing case, digits and symbols:
+// long enough that guessing against the stored scrypt hash is uneconomical,
+// varied enough to survive dictionary pressure. Returns an error string, or
+// null when the password is acceptable.
+function adminPasswordPolicyError(password) {
+  if (typeof password !== 'string' || password.length < 12) {
+    return 'Password must be at least 12 characters';
+  }
+  if (!/[A-Z]/.test(password) || !/[a-z]/.test(password) || !/[0-9]/.test(password) || !/[^A-Za-z0-9]/.test(password)) {
+    return 'Password must mix upper/lowercase, digits and symbols';
+  }
+  return null;
+}
+
 function hashPassword(plain) {
   const salt = crypto.randomBytes(16).toString('hex');
   const derived = crypto.scryptSync(String(plain), salt, 64).toString('hex');
@@ -396,7 +851,7 @@ const MANAGER_SECTIONS = {
   customers:    { label: 'Customers',       options: { edit: 'Edit customer', delete: 'Delete customer' } },
   waiting:      { label: 'Waiting Customers', options: { delete: 'Remove from waiting list', grant: 'Fulfill custom grant' } },
   income:       { label: 'Income',          options: {} },
-  users:        { label: 'Users',           options: { addCredits: 'Add credits', delete: 'Delete user' } },
+  users:        { label: 'Users',           options: { addCredits: 'Add credits', delete: 'Delete user', manageUsername: 'Approve username changes' } },
   deals:        { label: 'Deals',           options: { add: 'Add deal', edit: 'Edit deal', delete: 'Delete deal' } },
   promotions:   { label: 'Promotions',      options: { add: 'Add promotion', edit: 'Edit promotion', delete: 'Delete promotion' } },
   faqs:         { label: 'Help & FAQs',     options: { add: 'Add FAQ', delete: 'Delete FAQ' } },
@@ -457,7 +912,8 @@ function requireAccess(section, option) {
       }
       return res.status(401).json({ error: 'Admin login required' });
     } catch (err) {
-      res.status(500).json({ error: err.message });
+      console.error('[500]', (res.req && res.req.method) || 'REQ', (res.req && res.req.originalUrl) || '', err);
+      res.status(500).json({ error: 'Something went wrong' });
     }
   };
 }
@@ -472,26 +928,83 @@ function requireAccess(section, option) {
 // for. It's not single-use (no server-side storage, to keep this route
 // stateless like the rest of the auth here) but the short window keeps
 // the exposure small.
-const RESET_TOKEN_MAX_AGE_MS = 1000 * 60 * 10; // 10 minutes
-function signResetToken(username) {
-  const body = Buffer.from(JSON.stringify({ u: username, t: 'reset', iat: Date.now() })).toString('base64url');
-  const sig = crypto.createHmac('sha256', AUTH_SECRET).update(body).digest('base64url');
-  return `${body}.${sig}`;
+function requireSelfUserParam(paramName = 'username') {
+  return (req, res, next) => {
+    const auth = getAuth(req);
+    if (!auth || auth.r !== 'user') return res.status(401).json({ error: 'Please log in to do that' });
+    if (auth.u !== req.params[paramName]) return res.status(403).json({ error: 'You can only access your own account' });
+    req.authUsername = auth.u;
+    next();
+  };
 }
-function verifyResetToken(token, username) {
-  if (!token || typeof token !== 'string' || token.indexOf('.') === -1) return false;
+function requireSelfUserBody(field = 'username') {
+  return (req, res, next) => {
+    const auth = getAuth(req);
+    if (!auth || auth.r !== 'user') return res.status(401).json({ error: 'Please log in to do that' });
+    if (!req.body || auth.u !== req.body[field]) return res.status(403).json({ error: 'You can only access your own account' });
+    req.authUsername = auth.u;
+    next();
+  };
+}
+
+const RESET_TOKEN_MAX_AGE_MS = 1000 * 60 * 10; // 10 minutes
+
+// Reset tokens are single-use. Every issued token carries a random nonce that
+// is recorded in a TTL collection, and that nonce is deleted the moment the
+// password change it authorized is actually applied. A leaked or intercepted
+// token is therefore worth exactly one use, and only inside its 10-minute
+// window — the old design was stateless and could be replayed for the whole
+// window.
+function decodeResetToken(token) {
+  if (!token || typeof token !== 'string' || token.indexOf('.') === -1) return null;
   const [body, sig] = token.split('.');
-  if (!body || !sig) return false;
+  if (!body || !sig) return null;
   const expected = crypto.createHmac('sha256', AUTH_SECRET).update(body).digest('base64url');
   const a = Buffer.from(sig);
   const b = Buffer.from(expected);
-  if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) return false;
+  if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) return null;
   let payload;
-  try { payload = JSON.parse(Buffer.from(body, 'base64url').toString('utf8')); } catch { return false; }
-  if (!payload || payload.t !== 'reset' || payload.u !== username) return false;
-  if (!payload.iat || (Date.now() - payload.iat) > RESET_TOKEN_MAX_AGE_MS) return false;
-  return true;
+  try { payload = JSON.parse(Buffer.from(body, 'base64url').toString('utf8')); } catch { return null; }
+  if (!payload || payload.t !== 'reset' || !payload.n || !payload.iat) return null;
+  if ((Date.now() - payload.iat) > RESET_TOKEN_MAX_AGE_MS) return null;
+  return payload;
 }
+
+async function signResetToken(username) {
+  const nonce = crypto.randomUUID();
+  const body = Buffer.from(JSON.stringify({ u: username, t: 'reset', n: nonce, iat: Date.now() })).toString('base64url');
+  const sig = crypto.createHmac('sha256', AUTH_SECRET).update(body).digest('base64url');
+  await resetTokensCollection.insertOne({
+    _id: nonce,
+    username,
+    createdAt: new Date(),
+    expiresAt: new Date(Date.now() + RESET_TOKEN_MAX_AGE_MS),
+  });
+  return `${body}.${sig}`;
+}
+
+// Checks signature, expiry, subject AND that the nonce has not been consumed
+// yet. Deliberately does not consume it: the token is burned only after the
+// password change succeeds, so a request that fails validation later on does
+// not force the customer to re-verify their WhatsApp number from scratch.
+async function verifyResetTokenAsync(token, username) {
+  const payload = decodeResetToken(token);
+  if (!payload || payload.u !== username) return false;
+  const record = await resetTokensCollection.findOne({ _id: payload.n, username });
+  return !!record;
+}
+
+// Called after a successful change to burn the token for good.
+async function consumeResetTokenAsync(token) {
+  const payload = decodeResetToken(token);
+  if (!payload || !payload.u) return;
+  try {
+    await resetTokensCollection.deleteOne({ _id: payload.n, username: payload.u });
+  } catch (err) {
+    console.error('⚠️ Could not consume reset token:', err.message);
+  }
+}
+
 
 // ─── Subscription credential masking ────────────────────────────────
 // Account email/password and screen PIN are the actual "keys" being sold.
@@ -501,28 +1014,194 @@ function verifyResetToken(token, username) {
 // tab. The shape of the data is left exactly the same (same accounts,
 // screens, customers) so the app keeps working; only the secret VALUES are
 // removed for people who aren't entitled to see them.
-function maskSubscriptionForViewer(sub, auth) {
-  if (auth && auth.r === 'admin') return sub; // admin sees everything
+// Reduce the subscription tree down to exactly what the current viewer is
+// entitled to see. Three levels of trust:
+//   1. admin    — full document, unchanged.
+//   2. manager  — customer records according to their grants, but the
+//                 streaming account's own identity (email) and password are
+//                 removed: those are the credentials that unlock the service
+//                 being resold, and they are not part of any manager role.
+//                 Set MANAGER_MAY_SEE_ACCOUNT_EMAIL to true if your staff
+//                 genuinely need the account e-mail to do their job — the
+//                 password stays hidden either way.
+//   3. customer — only their own slot is visible in full; every other slot
+//                 collapses to an anonymous "occupied" marker, so the shop
+//                 can still count availability without revealing who else is
+//                 on that screen.
+// In every non-admin case these never leave the server:
+//   acc.email and acc.password of any account the viewer does NOT hold a
+//   slot on, every other customer's identity/contact/expiry,
+//   scr.pin (except the owner's own PIN), and the private
+//   `notes` / `sourceWaitingId` bookkeeping.
+//
+// What is deliberately KEPT for a customer: the e-mail, password and PIN of
+// the exact account+screen they actually hold a slot on. Those are the
+// credentials the shop sold them and the ones the customer portal's
+// "My Subscriptions" folder prints (it reads them straight out of this
+// masked list); hiding them would delete the customer's own purchase from
+// their own portal. The same values also arrive once, scoped, through
+// claimedCredentials when the slot is allocated.
+// Each account keeps its `id` because the purchase flows reference it; an id
+// on its own is meaningless without the server-side store.
+const MANAGER_MAY_SEE_ACCOUNT_EMAIL = false;
+function maskSubscriptionForViewer(sub, auth, mayManageSubscriptions = false, maySeeCustomerList = false) {
+  if (auth && auth.r === 'admin') return sub;
+  const isManager = !!(auth && auth.r === 'manager');
   const username = auth && auth.r === 'user' ? auth.u : null;
+
   const accounts = (sub.accounts || []).map(acc => {
     const screens = (acc.screens || []).map(scr => {
       const screenOwned = !!username && (scr.customers || []).some(c => c.username === username);
+      const customers = (scr.customers || []).map(c => {
+        // Manager views: full or partial customer records per grant. The
+        // customer's own subscription password field is nothing the dashboard
+        // ever renders, so it is blanked in both cases; `notes` are private
+        // bookkeeping and only reach a manager who may manage subscriptions.
+        if (isManager && mayManageSubscriptions) return { ...c, password: '' };
+        if (isManager && maySeeCustomerList) return { ...c, password: '', notes: '' };
+        // The owner sees their own record, minus private bookkeeping fields
+        // no client needs.
+        if (screenOwned && c.username === username) {
+          const { password, notes, sourceWaitingId, ...rest } = c;
+          return { ...rest, password: '' };
+        }
+        // Every other slot becomes an opaque placeholder — the availability
+        // calculation only ever counts these.
+        return { username: '__occupied__', name: '', whatsapp: '', expiryDate: '', password: '' };
+      });
       return {
         ...scr,
         pin: screenOwned ? (scr.pin || '') : '',
-        // Never expose any customer's stored password to other viewers.
-        customers: (scr.customers || []).map(c => ({ ...c, password: '' }))
+        customers
       };
     });
     const accountOwned = !!username && (acc.screens || []).some(scr =>
       (scr.customers || []).some(c => c.username === username));
+    const { email, password, ...safeAcc } = acc;
     return {
-      ...acc,
-      password: accountOwned ? (acc.password || '') : '',
+      ...safeAcc,
+      email: (accountOwned || (isManager && MANAGER_MAY_SEE_ACCOUNT_EMAIL)) ? (email || '') : '',
+      // Only a customer who holds a slot on THIS account gets its password
+      // back; everybody else gets an empty string in the same field so the
+      // response shape never changes.
+      password: accountOwned ? (password || '') : '',
       screens
     };
   });
   return { ...sub, accounts };
+}
+
+// ─── Server-side slot allocation ────────────────────────────────
+// Cart checkout never trusts a client-supplied accountId/screenId.
+// Instead, the server re-derives the assignment using the same rules the
+// single-purchase flows already follow. These helpers are used only by
+// the cart checkout route; the single-purchase flows continue to compute
+// allocation client-side and pass it to /allocate, which re-verifies.
+//
+// Rules:
+//   • Netflix  — max 3 customers per screen. Optional "sameAccount" and
+//                "specificScreenId" preferences. Falls back across
+//                accounts when those can't be honored.
+//   • Amazon   — unlimited per screen, but the same username + whatsapp
+//                can never appear twice on the same screen.
+//   • Simple   — one slot per account, walked in account/screen order.
+function computeAllocationPlan(sub, config, username, whatsapp) {
+  const accounts = Array.isArray(sub.accounts) ? sub.accounts : [];
+  if (accounts.length === 0) return { allocations: [], waiting: true, reason: 'no_accounts' };
+
+  const customerOn = (screen) => (screen.customers || []);
+  const containsUser = (screen) => customerOn(screen).some(c => c.username === username || c.whatsapp === whatsapp);
+
+  if (sub.type === 'netflix') {
+    const screensRequested = Math.max(1, Number(config.screens) || 1);
+    const sameAccount = !!config.sameAccount;
+    const specificScreenId = config.specificScreenId || null;
+
+    const slots = [];
+    accounts.forEach(acc => (acc.screens || []).forEach(screen => {
+      const count = customerOn(screen).length;
+      if (count >= 3) return;
+      if (containsUser(screen)) return;
+      slots.push({ account: acc, screen, count });
+    }));
+
+    if (slots.length < screensRequested) {
+      return { allocations: [], waiting: true, reason: 'not_enough_slots' };
+    }
+
+    // Specific-screen preference takes priority when it's usable.
+    let chosen = [];
+    if (specificScreenId) {
+      const target = slots.find(s => s.screen.id === specificScreenId);
+      if (target) chosen.push(target);
+    }
+
+    // Same-account mode: cluster all requested screens under one account.
+    if (sameAccount && chosen.length < screensRequested) {
+      const byAccount = {};
+      slots.forEach(s => {
+        if (chosen.some(c => c.screen.id === s.screen.id)) return;
+        (byAccount[s.account.id] = byAccount[s.account.id] || []).push(s);
+      });
+      const qualifying = Object.values(byAccount).filter(group => group.length >= (screensRequested - chosen.length));
+      if (qualifying.length > 0) {
+        // Prefer the group with the fewest customers across it (most room).
+        const best = qualifying.sort((a, b) => a.reduce((n, s) => n + s.count, 0) - b.reduce((n, s) => n + s.count, 0))[0];
+        chosen = chosen.concat(best.slice(0, screensRequested - chosen.length));
+      }
+    }
+
+    // Fill the remainder from the global pool, most-room-first.
+    if (chosen.length < screensRequested) {
+      const remaining = slots
+        .filter(s => !chosen.some(c => c.screen.id === s.screen.id))
+        .sort((a, b) => a.count - b.count);
+      chosen = chosen.concat(remaining.slice(0, screensRequested - chosen.length));
+    }
+
+    if (chosen.length < screensRequested) {
+      return { allocations: [], waiting: true, reason: 'not_enough_slots' };
+    }
+
+    return {
+      allocations: chosen.map(s => ({ accountId: s.account.id, screenId: s.screen.id, screenName: s.screen.name })),
+      waiting: false,
+    };
+  }
+
+  if (sub.type === 'amazon') {
+    const slots = [];
+    accounts.forEach(acc => (acc.screens || []).forEach(screen => {
+      if (containsUser(screen)) return;
+      slots.push({ account: acc, screen, count: customerOn(screen).length });
+    }));
+    if (slots.length === 0) return { allocations: [], waiting: true, reason: 'no_slots' };
+    slots.sort((a, b) => a.count - b.count);
+    const chosen = slots[0];
+    return {
+      allocations: [{ accountId: chosen.account.id, screenId: chosen.screen.id, screenName: chosen.screen.name }],
+      waiting: false,
+    };
+  }
+
+  // Simple subscription: one screen from the first account that has room.
+  for (const acc of accounts) {
+    for (const screen of (acc.screens || [])) {
+      if (containsUser(screen)) {
+        // Returning customer — send to their existing screen.
+        return { allocations: [{ accountId: acc.id, screenId: screen.id, screenName: screen.name }], waiting: false };
+      }
+      if (customerOn(screen).length === 0) {
+        return { allocations: [{ accountId: acc.id, screenId: screen.id, screenName: screen.name }], waiting: false };
+      }
+    }
+  }
+  // Fall back to the first screen of the first account (mirrors existing
+  // single-purchase behavior).
+  const firstAcc = accounts[0];
+  const firstScreen = firstAcc && (firstAcc.screens || [])[0];
+  if (!firstScreen) return { allocations: [], waiting: true, reason: 'no_slots' };
+  return { allocations: [{ accountId: firstAcc.id, screenId: firstScreen.id, screenName: firstScreen.name }], waiting: false };
 }
 
 // The real account credentials for one specific slot — used only to hand a
@@ -544,41 +1223,111 @@ const BLANK_CREDENTIALS = { email: '', password: '', pin: '' };
 app.get('/api/admin/settings', async (req, res) => {
   try {
     const settings = await getAdminSettings();
+    const normalizedPromo = sanitizePromoShowcase(settings.promoShowcase || {}, settings.promoImage || null, false).value;
     res.json({
       hasPassword: !!settings.password,
       hasRecoveryNumber: !!settings.recoveryNumber,
-      theme: settings.theme || 'classic'
+      theme: settings.theme || 'classic',
+      promoImage: (normalizedPromo && normalizedPromo.image) || settings.promoImage || null,
+      promoShowcase: normalizedPromo
     });
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    console.error('[500]', (res.req && res.req.method) || 'REQ', (res.req && res.req.originalUrl) || '', err);
+    res.status(500).json({ error: 'Something went wrong' });
   }
 });
 
 // Admin login: the entered password is checked here on the server and only
 // a yes/no result is returned. The real password never reaches the browser.
-app.post('/api/admin/login', async (req, res) => {
+// ─── ONE-TIME ADMIN SETUP ────────────────────────────────────
+// Replaces the old "seed a working admin password" behaviour. This route
+// only ever succeeds while NO admin password exists, so on a fresh deploy it
+// is the single, explicit step that creates the admin credential, and on a
+// live deployment it can never fire — it is self-locking.
+//
+// ADMIN_SETUP_KEY is read from the environment and must be a long random
+// string set by whoever deploys. If it is missing, setup is disabled
+// entirely (fail-closed) rather than falling open. The offline equivalent is
+// scripts/bootstrap-admin.js, which talks to MongoDB directly.
+app.post('/api/admin/setup',
+  adminBackoffGuard,
+  rateLimit({ id: 'admin-setup', limit: 3, windowMs: 15 * 60 * 1000, key: ipAndIdentifier(() => 'admin-setup') }),
+  async (req, res) => {
+    try {
+      const { password, recoveryNumber, setupKey } = req.body || {};
+
+      const expectedKey = process.env.ADMIN_SETUP_KEY;
+      if (!expectedKey) {
+        return res.status(503).json({ error: 'Admin setup is disabled on this deployment (ADMIN_SETUP_KEY is not set)' });
+      }
+      // Constant-time compare so the key cannot be guessed byte-by-byte.
+      const provided = Buffer.from(String(setupKey || ''));
+      const expected = Buffer.from(String(expectedKey));
+      const keyOk = provided.length === expected.length && crypto.timingSafeEqual(provided, expected);
+      if (!keyOk) {
+        recordAdminAuthResult(req, false);
+        return res.status(401).json({ error: 'Invalid setup key' });
+      }
+
+      const policyError = adminPasswordPolicyError(password);
+      if (policyError) return res.status(400).json({ error: policyError });
+      if (!/^\d{6,12}$/.test(String(recoveryNumber || '').trim())) {
+        return res.status(400).json({ error: 'Recovery number must be 6-12 digits' });
+      }
+
+      const existing = await getAdminSettings();
+      if (existing.password) {
+        return res.status(409).json({ error: 'Admin is already configured. Use /api/admin/login instead.' });
+      }
+
+      await adminSettingsCollection.updateOne(
+        { _id: ADMIN_SETTINGS_ID },
+        { $set: { password: hashPassword(password), recoveryNumber: String(recoveryNumber).trim() } },
+        { upsert: true }
+      );
+      recordAdminAuthResult(req, true);
+      res.json({ success: true });
+    } catch (err) {
+      console.error('POST /api/admin/setup failed:', err);
+      res.status(500).json({ error: 'Something went wrong' });
+    }
+  });
+
+
+app.post('/api/admin/login', adminBackoffGuard, rateLimit({ id: 'admin-login', limit: 5, windowMs: 15 * 60 * 1000, key: ipAndIdentifier(() => 'admin') }), async (req, res) => {
   try {
     const { password } = req.body;
-    if (!password) return res.status(400).json({ success: false, error: 'Password is required' });
+    if (typeof password !== 'string' || !password) {
+      return res.status(400).json({ success: false, error: 'Password is required' });
+    }
     const settings = await getAdminSettings();
+    // No stored password = this database has never been set up. Never accept
+    // anything in that state (that was how the old default password worked).
+    if (!settings.password) {
+      recordAdminAuthResult(req, false);
+      return res.status(401).json({ success: false, error: 'Invalid password' });
+    }
     if (!verifyPassword(password, settings.password)) {
+      recordAdminAuthResult(req, false);
       return res.status(401).json({ success: false, error: 'Invalid password' });
     }
     // Upgrade a legacy plain-text admin password to a hash on first login.
     if (!isHashed(settings.password)) {
       await adminSettingsCollection.updateOne({ _id: ADMIN_SETTINGS_ID }, { $set: { password: hashPassword(password) } });
     }
+    recordAdminAuthResult(req, true);
     res.json({ success: true, token: signToken({ u: 'admin', r: 'admin' }) });
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    console.error('[500]', (res.req && res.req.method) || 'REQ', (res.req && res.req.originalUrl) || '', err);
+    res.status(500).json({ error: 'Something went wrong' });
   }
 });
 
 app.put('/api/admin/settings', async (req, res) => {
   try {
-    const { password, recoveryNumber, theme } = req.body;
+    const { password, recoveryNumber, theme, promoImage, promoShowcase } = req.body;
     const auth = getAuth(req);
-    const changingSecret = (password !== undefined && password !== '') || recoveryNumber !== undefined;
+    const changingSecret = (password !== undefined && password !== '') || recoveryNumber !== undefined || promoImage !== undefined || promoShowcase !== undefined;
     // Password and recovery number are true admin secrets — a manager must
     // never be able to change either, no matter what sections they were
     // granted, since the recovery number alone can be used to reset the
@@ -594,44 +1343,81 @@ app.put('/api/admin/settings', async (req, res) => {
       return res.status(401).json({ error: 'Login required' });
     }
     const update = {};
-    if (password !== undefined && password !== '') update.password = hashPassword(password);
-    if (recoveryNumber !== undefined) update.recoveryNumber = recoveryNumber;
+    if (password !== undefined && password !== '') {
+      const policyError = adminPasswordPolicyError(password);
+      if (policyError) return res.status(400).json({ error: policyError });
+      update.password = hashPassword(password);
+    }
+    if (recoveryNumber !== undefined) {
+      if (!/^\d{8,12}$/.test(String(recoveryNumber).trim())) {
+        return res.status(400).json({ error: 'Recovery number must be 8-12 digits' });
+      }
+      update.recoveryNumber = String(recoveryNumber).trim();
+    }
     // Only ever store a theme id we actually ship — an unrecognized value
     // here would otherwise silently break every visitor's page.
-    const VALID_THEMES = ['classic', 'spiderman'];
+    const VALID_THEMES = ['classic', 'spiderman', 'pakistan', 'ben10', 'cod', 'hellokitty'];
     if (theme !== undefined) {
       if (!VALID_THEMES.includes(theme)) {
         return res.status(400).json({ error: 'Unknown theme' });
       }
       update.theme = theme;
     }
+    if (promoShowcase !== undefined) {
+      if (promoShowcase === null) {
+        update.promoShowcase = { ...DEFAULT_PROMO_SHOWCASE, image: null };
+        update.promoImage = null;
+      } else if (typeof promoShowcase !== 'object' || Array.isArray(promoShowcase)) {
+        return res.status(400).json({ error: 'Invalid promoShowcase payload' });
+      } else {
+        const { value, error } = sanitizePromoShowcase(promoShowcase, null, true);
+        if (error) return res.status(400).json({ error });
+        update.promoShowcase = value;
+        update.promoImage = value.image || null;
+      }
+    } else if (promoImage !== undefined) {
+      if (promoImage === null || promoImage === '') {
+        update.promoImage = null;
+        update.promoShowcase = { ...DEFAULT_PROMO_SHOWCASE, image: null };
+      } else if (typeof promoImage !== 'string' || !promoImage.startsWith('data:image/') || promoImage.length >= 900000) {
+        return res.status(400).json({ error: 'Image is too large' });
+      } else {
+        update.promoImage = promoImage;
+        update.promoShowcase = sanitizePromoShowcase({ image: promoImage }, promoImage, false).value;
+      }
+    }
     if (Object.keys(update).length === 0) {
       return res.status(400).json({ error: 'Nothing to update' });
     }
     await adminSettingsCollection.updateOne({ _id: ADMIN_SETTINGS_ID }, { $set: update }, { upsert: true });
     const settings = await adminSettingsCollection.findOne({ _id: ADMIN_SETTINGS_ID });
+    const normalizedPromo = sanitizePromoShowcase(settings.promoShowcase || {}, settings.promoImage || null, false).value;
     res.json({
       success: true,
       hasPassword: !!settings.password,
       hasRecoveryNumber: !!settings.recoveryNumber,
-      theme: settings.theme || 'classic'
+      theme: settings.theme || 'classic',
+      promoImage: (normalizedPromo && normalizedPromo.image) || settings.promoImage || null,
+      promoShowcase: normalizedPromo
     });
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    console.error('[500]', (res.req && res.req.method) || 'REQ', (res.req && res.req.originalUrl) || '', err);
+    res.status(500).json({ error: 'Something went wrong' });
   }
 });
 
 // Forgot-password recovery: verified entirely server-side against the
 // stored recovery number, so the correct number is never sent to (or
 // checked in) the browser — only whether it matched.
-app.post('/api/admin/recover', async (req, res) => {
+app.post('/api/admin/recover', adminBackoffGuard, rateLimit({ id: 'admin-recover', limit: 5, windowMs: 15 * 60 * 1000, key: ipAndIdentifier(() => 'admin') }), async (req, res) => {
   try {
     const { recoveryNumber, newPassword } = req.body;
     if (!recoveryNumber || !newPassword) {
       return res.status(400).json({ error: 'Recovery number and new password are required' });
     }
-    if (newPassword.length < 4) {
-      return res.status(400).json({ error: 'New password must be at least 4 characters' });
+    const policyError = adminPasswordPolicyError(newPassword);
+    if (policyError) {
+      return res.status(400).json({ error: policyError });
     }
     const settings = await adminSettingsCollection.findOne({ _id: ADMIN_SETTINGS_ID });
     if (!settings || !settings.recoveryNumber) {
@@ -643,10 +1429,67 @@ app.post('/api/admin/recover', async (req, res) => {
     await adminSettingsCollection.updateOne({ _id: ADMIN_SETTINGS_ID }, { $set: { password: hashPassword(newPassword) } });
     res.json({ success: true });
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    console.error('[500]', (res.req && res.req.method) || 'REQ', (res.req && res.req.originalUrl) || '', err);
+    res.status(500).json({ error: 'Something went wrong' });
   }
 });
 
+
+// ─── DE-BACKDOORING EXISTING DATABASES ───────────────────────
+// Earlier builds of this file shipped with a working default admin password
+// ('admin123'), a default recovery number ('359609') and a seeded customer
+// account literally named `admin` protected by the same password. Those
+// values are public knowledge (they are in this file's history and in every
+// copy of it), so any deployment still carrying them is open to anybody who
+// has ever read the source. Removing the defaults from the seeding code only
+// fixes *new* databases — this pass fixes ones that are already live.
+//
+// It is deliberately narrow: only credentials that still verify against the
+// exact shipped defaults are touched, so a real (if short) password chosen by
+// the owner is never silently destroyed by an upgrade.
+const LEGACY_DEFAULT_ADMIN_PASSWORD = 'admin123';
+const LEGACY_DEFAULT_RECOVERY = '359609';
+const LEGACY_SEEDED_USERNAME = 'admin';
+
+async function purgeLegacyDefaultCredentials() {
+  try {
+    const settings = await adminSettingsCollection.findOne({ _id: ADMIN_SETTINGS_ID });
+    if (settings) {
+      const clear = {};
+      if (settings.password && verifyPassword(LEGACY_DEFAULT_ADMIN_PASSWORD, settings.password)) {
+        clear.password = null;
+      }
+      if (String(settings.recoveryNumber || '').trim() === LEGACY_DEFAULT_RECOVERY) {
+        clear.recoveryNumber = null;
+      }
+      if (Object.keys(clear).length) {
+        await adminSettingsCollection.updateOne({ _id: ADMIN_SETTINGS_ID }, { $set: clear });
+        console.warn('🔒 Shipped default admin credentials detected and removed. The admin panel now requires one-time setup: POST /api/admin/setup with ADMIN_SETUP_KEY, or run scripts/bootstrap-admin.js.');
+      }
+    }
+
+    const legacyUser = await usersCollection.findOne({ username: LEGACY_SEEDED_USERNAME });
+    if (legacyUser && verifyCustomerPassword(LEGACY_DEFAULT_ADMIN_PASSWORD, legacyUser.password)) {
+      // Not deleted: the record may carry credits or subscription history.
+      // Instead it is given a random password nobody knows, which removes the
+      // backdoor immediately and is reversible through the normal admin flow.
+      await usersCollection.updateOne(
+        { username: LEGACY_SEEDED_USERNAME },
+        {
+          $set: {
+            password: encryptCustomerPassword(crypto.randomBytes(24).toString('base64url')),
+            legacyBackdoorDisabledAt: new Date(),
+          },
+        }
+      );
+      console.warn('🔒 The seeded "admin" customer account still used the shipped default password. It has been given a random password. Delete that account from the Users tab if it is not needed.');
+    }
+  } catch (err) {
+    // Never let this stop the service from booting — worst case the operator
+    // sees the warning above on the next start instead.
+    console.error('⚠️ Legacy default-credential purge failed:', err.message);
+  }
+}
 
 async function seedData() {
   try {
@@ -913,18 +1756,17 @@ async function seedData() {
       console.log('✅ Default deals seeded');
     }
 
+    // No user account is seeded here on purpose. A seeded login with a
+    // predictable password is a permanent backdoor — every fresh deployment
+    // of this code would silently ship a well-known account that anyone who
+    // has read the source can sign into. The first real customer signup
+    // creates the first user; admin rights live in adminSettings, which start
+    // unconfigured until the one-time setup step runs.
     const userCount = await usersCollection.countDocuments();
     if (userCount === 0) {
-      await usersCollection.insertOne({
-        username: 'admin',
-        password: 'admin123',
-        whatsapp: '+923079163485',
-        purchaseCount: 0,
-        credits: 1000,
-        createdAt: new Date()
-      });
-      console.log('✅ Default admin user created');
+      console.log('ℹ️ No customer accounts yet — the first signup creates one.');
     }
+
   } catch (err) {
     console.error('Error seeding data:', err);
   }
@@ -935,10 +1777,17 @@ async function seedData() {
 app.get('/api/subscriptions', async (req, res) => {
   try {
     const auth = getAuth(req);
+    // A manager's view of customer records depends on which sections the admin
+    // actually granted them, so those grants have to reach the mask.
+    const [managerMayManage, managerMaySeeCustomers] = auth && auth.r === 'manager' ? await Promise.all([
+      managerHasAccess(auth.u, 'subscriptions', 'edit'),
+      managerHasAccess(auth.u, 'customers', 'edit'),
+      managerHasAccess(auth.u, 'customers')
+    ]).then(([subscriptionsEdit, customersEdit, customersView]) => [subscriptionsEdit || customersEdit, customersView]) : [false, false];
     const subs = await subscriptionsCollection.find({}).toArray();
     // Account passwords / PINs are blanked for anyone who isn't the admin or
     // the customer that owns the slot — see maskSubscriptionForViewer.
-    const payload = subs.map(s => maskSubscriptionForViewer(s, auth));
+    const payload = subs.map(s => maskSubscriptionForViewer(s, auth, managerMayManage, managerMaySeeCustomers));
     const body = JSON.stringify(payload);
 
     // ETag = a fingerprint of this exact response body. Every client that
@@ -956,7 +1805,8 @@ app.get('/api/subscriptions', async (req, res) => {
     res.set('Content-Type', 'application/json');
     res.send(body);
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    console.error('[500]', (res.req && res.req.method) || 'REQ', (res.req && res.req.originalUrl) || '', err);
+    res.status(500).json({ error: 'Something went wrong' });
   }
 });
 
@@ -964,15 +1814,22 @@ app.get('/api/subscriptions/:id', async (req, res) => {
   try {
     const sub = await subscriptionsCollection.findOne({ id: req.params.id });
     if (!sub) return res.status(404).json({ error: 'Not found' });
-    res.json(maskSubscriptionForViewer(sub, getAuth(req)));
+    const auth = getAuth(req);
+    const [managerMayManage, managerMaySeeCustomers] = auth && auth.r === 'manager' ? await Promise.all([
+      managerHasAccess(auth.u, 'subscriptions', 'edit'),
+      managerHasAccess(auth.u, 'customers', 'edit'),
+      managerHasAccess(auth.u, 'customers')
+    ]).then(([subscriptionsEdit, customersEdit, customersView]) => [subscriptionsEdit || customersEdit, customersView]) : [false, false];
+    res.json(maskSubscriptionForViewer(sub, auth, managerMayManage, managerMaySeeCustomers));
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    console.error('[500]', (res.req && res.req.method) || 'REQ', (res.req && res.req.originalUrl) || '', err);
+    res.status(500).json({ error: 'Something went wrong' });
   }
 });
 
 app.post('/api/subscriptions', requireAccess('subscriptions', 'add'), async (req, res) => {
   try {
-    const { id, name, type, accounts, costPerMonth, sellingPrice, slots, askFor, description, importantNote, logo } = req.body;
+    const { id, name, type, accounts, costPerMonth, sellingPrice, slots, askFor, description, importantNote, logo, netflixPricing } = req.body;
     const existing = await subscriptionsCollection.findOne({ id });
     if (existing) {
       return res.status(400).json({ error: 'Subscription id already exists' });
@@ -989,12 +1846,14 @@ app.post('/api/subscriptions', requireAccess('subscriptions', 'add'), async (req
       description: description || '',
       importantNote: importantNote || '',
       logo: logo || '',
+      netflixPricing: netflixPricing || {},
       createdAt: new Date()
     };
     await subscriptionsCollection.insertOne(newSub);
     res.json(newSub);
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    console.error('[500]', (res.req && res.req.method) || 'REQ', (res.req && res.req.originalUrl) || '', err);
+    res.status(500).json({ error: 'Something went wrong' });
   }
 });
 
@@ -1030,13 +1889,15 @@ function dedupeAccounts(accounts) {
   return order;
 }
 
+// Subscription-level edits intentionally never accept `accounts`. Account and
+// screen mutations have dedicated atomic routes below, so a stale admin tab
+// cannot replace customer allocations that arrived after it loaded.
 app.put('/api/subscriptions/:id', requireAccess('subscriptions', 'edit'), async (req, res) => {
   try {
-    const { name, type, accounts, costPerMonth, sellingPrice, slots, askFor, description, importantNote, logo } = req.body;
+    const { name, type, costPerMonth, sellingPrice, slots, askFor, description, importantNote, logo, netflixPricing } = req.body || {};
     const update = {};
     if (name !== undefined) update.name = name;
     if (type !== undefined) update.type = type;
-    if (accounts !== undefined) update.accounts = dedupeAccounts(accounts);
     if (costPerMonth !== undefined) update.costPerMonth = costPerMonth;
     if (sellingPrice !== undefined) update.sellingPrice = sellingPrice;
     if (slots !== undefined) update.slots = slots;
@@ -1044,6 +1905,10 @@ app.put('/api/subscriptions/:id', requireAccess('subscriptions', 'edit'), async 
     if (description !== undefined) update.description = description;
     if (importantNote !== undefined) update.importantNote = importantNote;
     if (logo !== undefined) update.logo = logo;
+    if (netflixPricing !== undefined) update.netflixPricing = netflixPricing;
+    if (Object.keys(update).length === 0) {
+      return res.status(400).json({ error: 'No subscription fields to update' });
+    }
     const result = await subscriptionsCollection.updateOne(
       { id: req.params.id },
       { $set: update }
@@ -1054,29 +1919,157 @@ app.put('/api/subscriptions/:id', requireAccess('subscriptions', 'edit'), async 
     const updated = await subscriptionsCollection.findOne({ id: req.params.id });
     res.json(updated);
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    console.error('[500]', (res.req && res.req.method) || 'REQ', (res.req && res.req.originalUrl) || '', err);
+    res.status(500).json({ error: 'Something went wrong' });
   }
 });
 
-// One-click cleanup for subscriptions that already have duplicate accounts
-// from before this guard existed — re-runs the same dedupe against
-// whatever's currently saved and reports how many were merged away.
-app.post('/api/subscriptions/:id/dedupe-accounts', requireAccess('subscriptions', 'edit'), async (req, res) => {
+// Atomic account-level edit. Only the selected account's fields are changed;
+// no request can replace the enclosing accounts array.
+app.put('/api/subscriptions/:id/accounts/:accountId', requireAccess('subscriptions', 'edit'), async (req, res) => {
   try {
-    const sub = await subscriptionsCollection.findOne({ id: req.params.id });
-    if (!sub) return res.status(404).json({ error: 'Not found' });
-    const before = (sub.accounts || []).length;
-    const deduped = dedupeAccounts(sub.accounts || []);
-    const duplicatesRemoved = before - deduped.length;
-    if (duplicatesRemoved > 0) {
-      await subscriptionsCollection.updateOne({ id: req.params.id }, { $set: { accounts: deduped } });
+    const { email, password, purchaseDate } = req.body || {};
+    const setObj = {};
+    // Empty strings mean "leave this field alone", never "erase it". Anyone
+    // who is not the admin receives masked account data (see
+    // maskSubscriptionForViewer), so an edit form opened by a manager submits
+    // the masked empty value for fields they cannot see — which must not be
+    // allowed to wipe a credential the shop is actively reselling. To clear a
+    // field on purpose, the admin edits it explicitly.
+    if (email !== undefined && String(email).trim() !== '') setObj['accounts.$[acc].email'] = email;
+    if (password !== undefined && String(password).trim() !== '') setObj['accounts.$[acc].password'] = password;
+    if (purchaseDate !== undefined) setObj['accounts.$[acc].purchaseDate'] = purchaseDate;
+
+    if (Object.keys(setObj).length === 0) {
+      return res.status(400).json({ error: 'No account fields to update' });
+    }
+    const result = await subscriptionsCollection.updateOne(
+      { id: req.params.id, 'accounts.id': req.params.accountId },
+      { $set: setObj },
+      { arrayFilters: [{ 'acc.id': req.params.accountId }] }
+    );
+    if (result.matchedCount === 0) {
+      return res.status(404).json({ error: 'Subscription or account not found' });
     }
     const updated = await subscriptionsCollection.findOne({ id: req.params.id });
-    res.json({ ...updated, duplicatesRemoved });
+    res.json(updated);
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    console.error('[500]', (res.req && res.req.method) || 'REQ', (res.req && res.req.originalUrl) || '', err);
+    res.status(500).json({ error: 'Something went wrong' });
   }
 });
+
+// Atomic screen-level edit. This leaves its customer list, and every other
+// account/screen, exactly as they are.
+app.put('/api/subscriptions/:id/accounts/:accountId/screens/:screenId', requireAccess('subscriptions', 'edit'), async (req, res) => {
+  try {
+    const { name, pin, pinResetAt, needsPinReset } = req.body || {};
+    const setObj = {};
+    // Same rule as the account route: a blank value arriving from a masked
+    // view is "unchanged", not "delete the PIN". Screen PINs are sold to
+    // customers, so silently erasing one is data loss, not a no-op.
+    if (name !== undefined && String(name).trim() !== '') setObj['accounts.$[acc].screens.$[scr].name'] = name;
+    if (pin !== undefined && String(pin).trim() !== '') setObj['accounts.$[acc].screens.$[scr].pin'] = pin;
+    if (pinResetAt !== undefined) setObj['accounts.$[acc].screens.$[scr].pinResetAt'] = pinResetAt;
+    if (needsPinReset !== undefined) setObj['accounts.$[acc].screens.$[scr].needsPinReset'] = needsPinReset;
+
+    if (Object.keys(setObj).length === 0) {
+      return res.status(400).json({ error: 'No screen fields to update' });
+    }
+    const result = await subscriptionsCollection.updateOne(
+      {
+        id: req.params.id,
+        accounts: { $elemMatch: { id: req.params.accountId, 'screens.id': req.params.screenId } }
+      },
+      { $set: setObj },
+      { arrayFilters: [{ 'acc.id': req.params.accountId }, { 'scr.id': req.params.screenId }] }
+    );
+    if (result.matchedCount === 0) {
+      return res.status(404).json({ error: 'Subscription, account, or screen not found' });
+    }
+    const updated = await subscriptionsCollection.findOne({ id: req.params.id });
+    res.json(updated);
+  } catch (err) {
+    console.error('[500]', (res.req && res.req.method) || 'REQ', (res.req && res.req.originalUrl) || '', err);
+    res.status(500).json({ error: 'Something went wrong' });
+  }
+});
+
+// Atomic account creation: appends only the new account, preserving all live
+// purchases already attached to other accounts.
+app.post('/api/subscriptions/:id/accounts', requireAccess('subscriptions', 'edit'), async (req, res) => {
+  try {
+    const input = req.body || {};
+    const account = {
+      ...input,
+      isDemo: !!input.isDemo,
+      id: input.id || crypto.randomUUID(),
+      screens: Array.isArray(input.screens) ? input.screens : []
+    };
+    const result = await subscriptionsCollection.updateOne(
+      { id: req.params.id },
+      { $push: { accounts: account } }
+    );
+    if (result.matchedCount === 0) {
+      return res.status(404).json({ error: 'Subscription not found' });
+    }
+    const updated = await subscriptionsCollection.findOne({ id: req.params.id });
+    res.json(updated);
+  } catch (err) {
+    console.error('[500]', (res.req && res.req.method) || 'REQ', (res.req && res.req.originalUrl) || '', err);
+    res.status(500).json({ error: 'Something went wrong' });
+  }
+});
+
+// Atomic account deletion: pulls only the chosen account, never a stale copy
+// of the full accounts array.
+app.delete('/api/subscriptions/:id/accounts/:accountId', requireAccess('subscriptions', 'delete'), async (req, res) => {
+  try {
+    const result = await subscriptionsCollection.updateOne(
+      { id: req.params.id, 'accounts.id': req.params.accountId },
+      { $pull: { accounts: { id: req.params.accountId } } }
+    );
+    if (result.matchedCount === 0) {
+      return res.status(404).json({ error: 'Subscription or account not found' });
+    }
+    const updated = await subscriptionsCollection.findOne({ id: req.params.id });
+    res.json(updated);
+  } catch (err) {
+    console.error('[500]', (res.req && res.req.method) || 'REQ', (res.req && res.req.originalUrl) || '', err);
+    res.status(500).json({ error: 'Something went wrong' });
+  }
+});
+
+// One-click cleanup for subscriptions that already have duplicate accounts.
+// The conditional accounts match makes this compare-and-swap: if a customer
+// purchase lands while dedupe is calculating, the write retries from the new
+// document instead of erasing that purchase with an older accounts snapshot.
+app.post('/api/subscriptions/:id/dedupe-accounts', requireAccess('subscriptions', 'edit'), async (req, res) => {
+  try {
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const sub = await subscriptionsCollection.findOne({ id: req.params.id });
+      if (!sub) return res.status(404).json({ error: 'Not found' });
+      const before = (sub.accounts || []).length;
+      const deduped = dedupeAccounts(sub.accounts || []);
+      const duplicatesRemoved = before - deduped.length;
+      if (duplicatesRemoved === 0) return res.json({ ...sub, duplicatesRemoved: 0 });
+
+      const result = await subscriptionsCollection.updateOne(
+        { id: req.params.id, accounts: sub.accounts },
+        { $set: { accounts: deduped } }
+      );
+      if (result.modifiedCount > 0) {
+        const updated = await subscriptionsCollection.findOne({ id: req.params.id });
+        return res.json({ ...updated, duplicatesRemoved });
+      }
+    }
+    return res.status(409).json({ error: 'Subscription changed while cleaning duplicates — please try again' });
+  } catch (err) {
+    console.error('[500]', (res.req && res.req.method) || 'REQ', (res.req && res.req.originalUrl) || '', err);
+    res.status(500).json({ error: 'Something went wrong' });
+  }
+});
+
 
 app.delete('/api/subscriptions/:id', requireAccess('subscriptions', 'delete'), async (req, res) => {
   try {
@@ -1086,7 +2079,8 @@ app.delete('/api/subscriptions/:id', requireAccess('subscriptions', 'delete'), a
     }
     res.json({ success: true });
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    console.error('[500]', (res.req && res.req.method) || 'REQ', (res.req && res.req.originalUrl) || '', err);
+    res.status(500).json({ error: 'Something went wrong' });
   }
 });
 
@@ -1120,6 +2114,16 @@ app.post('/api/subscriptions/:id/allocate', async (req, res) => {
       });
     }
 
+    const buyerUser = await usersCollection.findOne({ username: customer.username });
+    const hasDemoCreditHistory = !(buyerUser && (buyerUser.hasDemoCredits || buyerUser.isDemo))
+      ? !!(await creditHistoryCollection.findOne({ username: customer.username, type: 'credit', isDemo: true }))
+      : true;
+    const isDemoCustomer = Boolean(
+      customer.isDemo ||
+      (buyerUser && (buyerUser.hasDemoCredits || buyerUser.isDemo)) ||
+      hasDemoCreditHistory
+    );
+
     const customerToInsert = {
       name: customer.name || '',
       username: customer.username,
@@ -1130,7 +2134,9 @@ app.post('/api/subscriptions/:id/allocate', async (req, res) => {
       days: customer.days || 0,
       screens: customer.screens || 1,
       email: customer.email || '',
-      purchasedAt: customer.purchasedAt || new Date().toISOString()
+      purchasedAt: customer.purchasedAt || new Date().toISOString(),
+      sourceWaitingId: customer.sourceWaitingId || null,
+      isDemo: isDemoCustomer
     };
     const result = await subscriptionsCollection.updateOne(
       { id: req.params.id },
@@ -1155,8 +2161,9 @@ app.post('/api/subscriptions/:id/allocate', async (req, res) => {
       claimedCredentials: maySeeCreds ? slotCredentials(updated, accountId, screenId) : BLANK_CREDENTIALS
     });
   } catch (err) {
-    console.error('POST /api/subscriptions/:id/allocate failed:', err.message, JSON.stringify(req.body));
-    res.status(500).json({ error: err.message });
+    console.error('POST /api/subscriptions/:id/allocate failed:', err.message, JSON.stringify(redact(req.body)));
+    console.error('[500]', (res.req && res.req.method) || 'REQ', (res.req && res.req.originalUrl) || '', err);
+    res.status(500).json({ error: 'Something went wrong' });
   }
 });
 
@@ -1165,12 +2172,14 @@ app.put('/api/subscriptions/:id/accounts/:accountId/screens/:screenId/customers/
     const { name, password, whatsapp, expiryDate, months, days, email, newUsername } = req.body;
     const setObj = {};
     if (name !== undefined) setObj['accounts.$[acc].screens.$[scr].customers.$[cust].name'] = name;
-    if (password !== undefined) setObj['accounts.$[acc].screens.$[scr].customers.$[cust].password'] = password;
+    // "Blank means unchanged": a masked view reports this field as an empty
+    // string, and posting that back must not erase the stored value.
+    if (password !== undefined && String(password).trim() !== '') setObj['accounts.$[acc].screens.$[scr].customers.$[cust].password'] = password;
     if (whatsapp !== undefined) setObj['accounts.$[acc].screens.$[scr].customers.$[cust].whatsapp'] = whatsapp;
     if (expiryDate !== undefined) setObj['accounts.$[acc].screens.$[scr].customers.$[cust].expiryDate'] = expiryDate;
     if (months !== undefined) setObj['accounts.$[acc].screens.$[scr].customers.$[cust].months'] = months;
     if (days !== undefined) setObj['accounts.$[acc].screens.$[scr].customers.$[cust].days'] = days;
-    if (email !== undefined) setObj['accounts.$[acc].screens.$[scr].customers.$[cust].email'] = email;
+    if (email !== undefined && String(email).trim() !== '') setObj['accounts.$[acc].screens.$[scr].customers.$[cust].email'] = email;
     if (newUsername !== undefined && newUsername !== req.params.username) {
       setObj['accounts.$[acc].screens.$[scr].customers.$[cust].username'] = newUsername;
     }
@@ -1195,7 +2204,8 @@ app.put('/api/subscriptions/:id/accounts/:accountId/screens/:screenId/customers/
     const updated = await subscriptionsCollection.findOne({ id: req.params.id });
     res.json(updated);
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    console.error('[500]', (res.req && res.req.method) || 'REQ', (res.req && res.req.originalUrl) || '', err);
+    res.status(500).json({ error: 'Something went wrong' });
   }
 });
 
@@ -1294,7 +2304,8 @@ app.post('/api/subscriptions/:id/accounts/:accountId/screens/:screenId/customers
 
     res.json({ success: true, newExpiryDate, newBalance: chargedUser.credits, amountCharged: amount });
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    console.error('[500]', (res.req && res.req.method) || 'REQ', (res.req && res.req.originalUrl) || '', err);
+    res.status(500).json({ error: 'Something went wrong' });
   }
 });
 
@@ -1311,7 +2322,403 @@ app.delete('/api/subscriptions/:id/accounts/:accountId/screens/:screenId/custome
     const updated = await subscriptionsCollection.findOne({ id: req.params.id });
     res.json(updated);
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    console.error('[500]', (res.req && res.req.method) || 'REQ', (res.req && res.req.originalUrl) || '', err);
+    res.status(500).json({ error: 'Something went wrong' });
+  }
+});
+
+// ─── Subscription Cart ─────────────────────────────────────────
+// A customer's own multi-item subscription cart. Separate from the existing
+// "social" cart collection — the two live side-by-side and never mix.
+// Prices shown in the cart are DISPLAY ONLY; the checkout route re-derives
+// them from the live subscription document so a stale cart can never
+// under-charge.
+app.get('/api/subscription-cart/:username', requireSelfUserParam(), async (req, res) => {
+  try {
+    const items = await subscriptionCartCollection
+      .find({ username: req.params.username })
+      .sort({ createdAt: 1 })
+      .toArray();
+    res.json(items);
+  } catch (err) {
+    console.error('GET /api/subscription-cart failed:', err);
+    res.status(500).json({ error: 'Something went wrong' });
+  }
+});
+
+// Add one configured subscription to the cart. Stores everything the
+// checkout route needs to (a) recompute the price, (b) recompute the
+// allocation server-side, and (c) know which optional fields the customer
+// already provided.
+app.post('/api/subscription-cart', requireSelfUserBody('username'), rateLimit({ id: 'subscription-cart-add', limit: 40, windowMs: 60 * 60 * 1000 }), async (req, res) => {
+  try {
+    const {
+      username,
+      subscriptionId,
+      screens,
+      durationType,
+      months,
+      days,
+      sameAccount,
+      specificScreenId,
+      email,
+      priceSnapshot,
+    } = req.body || {};
+
+    if (!username || !subscriptionId) {
+      return res.status(400).json({ error: 'Missing required fields' });
+    }
+    // The price the client saw is display-only; log it so a mismatch at
+    // checkout can be attributed, but never trust it for the actual charge.
+    const sub = await subscriptionsCollection.findOne({ id: subscriptionId });
+    if (!sub) return res.status(404).json({ error: 'Subscription not found' });
+
+    const isNetflix = sub.type === 'netflix';
+    const isSimple = !['netflix', 'amazon'].includes(sub.type);
+
+    // Duration normalization.
+    const duration = durationType === 'days' ? 'days' : 'months';
+    const totalMonths = duration === 'months' ? (Number(months) || 1) : 0;
+    const totalDays = duration === 'days' ? (Number(days) || 30) : 0;
+    if (duration === 'months' && (!totalMonths || totalMonths < 1)) {
+      return res.status(400).json({ error: 'Invalid duration' });
+    }
+    if (duration === 'days' && (!totalDays || totalDays < 1)) {
+      return res.status(400).json({ error: 'Invalid duration' });
+    }
+
+    // Screens only apply to Netflix; other types are fixed at 1.
+    const screensValue = isNetflix ? Math.max(1, Math.min(5, Number(screens) || 1)) : 1;
+
+    // Sanity check the price the client showed — must be a positive integer
+    // when the subscription actually has a selling price configured.
+    const clientShownPrice = Number(priceSnapshot);
+    if (Number.isFinite(clientShownPrice) && clientShownPrice < 0) {
+      return res.status(400).json({ error: 'Invalid price' });
+    }
+
+    // Reject custom-type subs — the CustomFlow is a request, not a purchase,
+    // and doesn't use this cart.
+    if (sub.type === 'custom') {
+      return res.status(400).json({ error: 'Custom subscriptions use the request flow, not the cart' });
+    }
+
+    const item = {
+      id: crypto.randomUUID(),
+      username,
+      subscriptionId,
+      subscriptionName: sub.name,
+      subscriptionType: sub.type,
+      screens: screensValue,
+      durationType: duration,
+      months: totalMonths,
+      days: totalDays,
+      sameAccount: isNetflix ? !!sameAccount : false,
+      specificScreenId: isNetflix && specificScreenId ? String(specificScreenId) : null,
+      email: (email || '').toString().trim().slice(0, 200),
+      // Display-only price. Real price is recomputed at checkout.
+      priceSnapshot: Number.isFinite(clientShownPrice) ? clientShownPrice : 0,
+      createdAt: new Date(),
+    };
+    await subscriptionCartCollection.insertOne(item);
+    const items = await subscriptionCartCollection.find({ username }).sort({ createdAt: 1 }).toArray();
+    res.json(items);
+  } catch (err) {
+    console.error('POST /api/subscription-cart failed:', err);
+    res.status(500).json({ error: 'Something went wrong' });
+  }
+});
+
+app.delete('/api/subscription-cart/:username/:itemId', requireSelfUserParam(), async (req, res) => {
+  try {
+    await subscriptionCartCollection.deleteOne({ id: req.params.itemId, username: req.params.username });
+    const items = await subscriptionCartCollection.find({ username: req.params.username }).sort({ createdAt: 1 }).toArray();
+    res.json(items);
+  } catch (err) {
+    console.error('DELETE /api/subscription-cart failed:', err);
+    res.status(500).json({ error: 'Something went wrong' });
+  }
+});
+
+// Pay for every subscription in the cart at once. Order of operations:
+//   1. Re-load the cart, re-derive every price from the live subscription
+//      document (never the client's priceSnapshot).
+//   2. Pre-compute an allocation plan for each item — this is a read-only
+//      step so we can tell the customer the real total before charging.
+//   3. Atomically deduct the total from the customer's credit balance.
+//   4. For each item, atomically push the allocation to its account/screen.
+//      If allocation fails at this stage (rare — slot got taken between
+//      steps 2 and 4), the item falls back to the waiting list, matching
+//      the single-purchase flow's behavior.
+//   5. Log a single credit-history entry for the whole checkout.
+//   6. Clear the cart.
+// Any failure in steps 3 or 4 that can't fall back safely triggers an
+// automatic refund of the credit total so the customer never pays for
+// nothing.
+app.post('/api/subscription-cart/:username/checkout', requireSelfUserParam(), rateLimit({ id: 'subscription-cart-checkout', limit: 10, windowMs: 15 * 60 * 1000 }), async (req, res) => {
+  try {
+    const { username } = req.params;
+    const { purchaseId } = req.body || {};
+
+    // Idempotency: a retried checkout with the same purchaseId just returns
+    // the already-processed state — never charges twice.
+    const idemKey = purchaseId ? `subscription-cart-checkout:${username}:${purchaseId}` : null;
+    const claimed = await claimIdempotencyKey(idemKey);
+    if (!claimed) {
+      const existing = await usersCollection.findOne({ username });
+      return res.json({
+        success: true,
+        duplicate: true,
+        newBalance: existing?.credits ?? null,
+        items: [],
+        charged: 0,
+      });
+    }
+
+    const items = await subscriptionCartCollection.find({ username }).sort({ createdAt: 1 }).toArray();
+    if (items.length === 0) {
+      if (idemKey) await processedPurchasesCollection.deleteOne({ _id: idemKey });
+      return res.status(400).json({ error: 'Your cart is empty' });
+    }
+
+    const user = await usersCollection.findOne({ username });
+    if (!user) {
+      if (idemKey) await processedPurchasesCollection.deleteOne({ _id: idemKey });
+      return res.status(404).json({ error: 'User not found' });
+    }
+
+    // ── Step 1 + 2: recompute prices and allocation plans ────────────
+    const planned = [];
+    let total = 0;
+    for (const item of items) {
+      const sub = await subscriptionsCollection.findOne({ id: item.subscriptionId });
+      if (!sub) {
+        // Subscription was deleted after being added — drop the item.
+        planned.push({ item, status: 'missing', reason: 'subscription_not_found' });
+        continue;
+      }
+      let itemPrice = 0;
+      if (sub.type === 'netflix') {
+        const monthsForPricing = item.durationType === 'months'
+          ? item.months
+          : Math.max(1, Math.ceil((item.days || 30) / 30));
+        itemPrice = getNetflixPriceServer(sub, item.screens, monthsForPricing);
+      } else {
+        const perMonth = Number(sub.sellingPrice) || 0;
+        const monthsForPricing = item.durationType === 'months'
+          ? item.months
+          : Math.max(1, Math.ceil((item.days || 30) / 30));
+        itemPrice = Math.round(perMonth * monthsForPricing);
+      }
+      if (!Number.isSafeInteger(itemPrice) || itemPrice <= 0) {
+        planned.push({ item, status: 'unpriced', reason: 'no_price_configured', sub });
+        continue;
+      }
+      const plan = computeAllocationPlan(sub, {
+        screens: item.screens,
+        sameAccount: item.sameAccount,
+        specificScreenId: item.specificScreenId,
+      }, username, user.whatsapp || '');
+      planned.push({
+        item,
+        status: plan.waiting ? 'waiting' : 'ready',
+        reason: plan.reason,
+        sub,
+        price: itemPrice,
+        allocations: plan.allocations,
+      });
+      // Waiting items are still charged — same as the single-purchase flow.
+      total += itemPrice;
+    }
+
+    if (!Number.isSafeInteger(total) || total < 0) {
+      if (idemKey) await processedPurchasesCollection.deleteOne({ _id: idemKey });
+      return res.status(400).json({ error: 'Invalid cart total' });
+    }
+    if (total === 0) {
+      if (idemKey) await processedPurchasesCollection.deleteOne({ _id: idemKey });
+      return res.status(400).json({ error: 'Nothing in your cart can be purchased right now — some items are no longer available.' });
+    }
+
+    // ── Step 3: atomic credits deduction ─────────────────────────────
+    const charged = await usersCollection.findOneAndUpdate(
+      { username, credits: { $gte: total } },
+      { $inc: { credits: -total } },
+      { returnDocument: 'after' }
+    );
+    const chargedUser = charged && charged.value !== undefined ? charged.value : charged;
+    if (!chargedUser) {
+      const current = await usersCollection.findOne({ username });
+      if (idemKey) await processedPurchasesCollection.deleteOne({ _id: idemKey });
+      return res.status(400).json({
+        error: `You need RS ${total} in credits to check out this cart — you currently have RS ${current?.credits || 0}. Top up and try again.`
+      });
+    }
+
+    // ── Step 4: allocate (or queue) each item ────────────────────────
+    const results = [];
+    let allocationFailureRequiresRefund = 0;
+    const purchaseIdForCustomer = purchaseId || crypto.randomUUID();
+    const now = new Date();
+    const totalDaysForExpiry = (item) => item.durationType === 'months'
+      ? item.months * 30
+      : item.days;
+    const expiryFor = (item) => {
+      const e = new Date(now);
+      e.setDate(e.getDate() + totalDaysForExpiry(item));
+      return e.toISOString().split('T')[0];
+    };
+
+    for (const plan of planned) {
+      if (plan.status === 'missing' || plan.status === 'unpriced') {
+        results.push({ item: plan.item, status: plan.status, reason: plan.reason });
+        continue;
+      }
+
+      const hasDemoHistory = !(user.hasDemoCredits || user.isDemo)
+        ? !!(await creditHistoryCollection.findOne({ username: user.username, type: 'credit', isDemo: true }))
+        : true;
+      const isDemoCartCustomer = Boolean(user.hasDemoCredits || user.isDemo || hasDemoHistory);
+
+      const customerPayload = {
+        name: user.name || user.username,
+        username: user.username,
+        password: '',
+        whatsapp: user.whatsapp || '',
+        expiryDate: expiryFor(plan.item),
+        months: plan.item.durationType === 'months' ? plan.item.months : 0,
+        days: totalDaysForExpiry(plan.item),
+        screens: plan.item.screens,
+        email: plan.item.email || '',
+        purchasedAt: now.toISOString(),
+        isDemo: isDemoCartCustomer,
+      };
+
+      if (plan.status === 'waiting') {
+        // No slot — still queued for admin fulfillment, exactly like the
+        // single-purchase out-of-stock flow.
+        try {
+          await waitingCollection.insertOne({
+            id: `waiting-${crypto.createHash('sha256').update(`${username}:${purchaseIdForCustomer}:${plan.item.subscriptionId}`).digest('hex').slice(0, 32)}`,
+            subscriptionId: plan.item.subscriptionId,
+            subscriptionName: plan.item.subscriptionName,
+            isCustomRequest: false,
+            name: user.name || user.username,
+            username,
+            whatsapp: user.whatsapp || '',
+            months: plan.item.durationType === 'months' ? plan.item.months : 1,
+            email: plan.item.email || '',
+            paidWithCredits: true,
+            creditsAmount: plan.price,
+            fulfilled: false,
+            purchasedAt: now.toISOString(),
+            createdAt: now,
+          });
+          results.push({ item: plan.item, status: 'waiting', price: plan.price, reason: plan.reason });
+        } catch (err) {
+          console.error('Cart checkout: waiting entry failed:', err);
+          results.push({ item: plan.item, status: 'waiting_save_failed', price: plan.price });
+        }
+        continue;
+      }
+
+      // Ready — attempt to allocate atomically. If it fails (slot taken
+      // between the plan step and here), fall back to waiting.
+      let allocated = false;
+      const failedReasons = [];
+      for (const alloc of plan.allocations) {
+        const customerToInsert = {
+          ...customerPayload,
+          expiryDate: expiryFor(plan.item),
+        };
+        const updateResult = await subscriptionsCollection.updateOne(
+          { id: plan.item.subscriptionId },
+          { $push: { 'accounts.$[acc].screens.$[scr].customers': customerToInsert } },
+          { arrayFilters: [{ 'acc.id': alloc.accountId }, { 'scr.id': alloc.screenId }] }
+        );
+        if (updateResult.matchedCount === 0 || updateResult.modifiedCount === 0) {
+          failedReasons.push({ alloc, reason: 'slot_unavailable' });
+          continue;
+        }
+        allocated = true;
+        results.push({
+          item: plan.item,
+          status: 'allocated',
+          price: plan.price,
+          accountId: alloc.accountId,
+          screenId: alloc.screenId,
+          screenName: alloc.screenName,
+        });
+      }
+
+      if (!allocated) {
+        // Every planned allocation failed — treat as waiting.
+        try {
+          await waitingCollection.insertOne({
+            id: `waiting-${crypto.createHash('sha256').update(`${username}:${purchaseIdForCustomer}:${plan.item.subscriptionId}:fallback`).digest('hex').slice(0, 32)}`,
+            subscriptionId: plan.item.subscriptionId,
+            subscriptionName: plan.item.subscriptionName,
+            isCustomRequest: false,
+            name: user.name || user.username,
+            username,
+            whatsapp: user.whatsapp || '',
+            months: plan.item.durationType === 'months' ? plan.item.months : 1,
+            email: plan.item.email || '',
+            paidWithCredits: true,
+            creditsAmount: plan.price,
+            fulfilled: false,
+            purchasedAt: now.toISOString(),
+            createdAt: now,
+          });
+          results.push({ item: plan.item, status: 'waiting', price: plan.price, reason: 'alloc_failed' });
+        } catch (err) {
+          console.error('Cart checkout: fallback waiting entry failed:', err);
+          allocationFailureRequiresRefund += plan.price;
+          results.push({ item: plan.item, status: 'refund_pending', price: plan.price });
+        }
+      }
+    }
+
+    // ── Step 4b: refund any items that couldn't be allocated OR queued ──
+    if (allocationFailureRequiresRefund > 0) {
+      await usersCollection.updateOne({ username }, { $inc: { credits: allocationFailureRequiresRefund } });
+      console.error(`Cart checkout: refunded ${allocationFailureRequiresRefund} credits due to un-allocatable items`);
+    }
+
+    // ── Step 5: credit history (single entry for the whole cart) ─────
+    try {
+      const chargedSoFar = total - allocationFailureRequiresRefund;
+      if (chargedSoFar > 0) {
+        await creditHistoryCollection.insertOne({
+          id: crypto.randomUUID(),
+          username,
+          type: 'debit',
+          amount: chargedSoFar,
+          reason: `Purchased ${items.length} subscription${items.length === 1 ? '' : 's'} from cart`,
+          purchaseId: purchaseIdForCustomer,
+          balanceAfter: (await usersCollection.findOne({ username }))?.credits ?? null,
+          createdAt: new Date(),
+        });
+      }
+    } catch (err) {
+      // Never fail the whole checkout over an accounting write.
+      console.error('Cart checkout: credit history write failed:', err);
+    }
+
+    // ── Step 6: clear the cart ────────────────────────────────────────
+    await subscriptionCartCollection.deleteMany({ username });
+
+    const freshUser = await usersCollection.findOne({ username });
+    res.json({
+      success: true,
+      charged: total - allocationFailureRequiresRefund,
+      refunded: allocationFailureRequiresRefund,
+      newBalance: freshUser?.credits ?? null,
+      items: results,
+    });
+  } catch (err) {
+    console.error('POST /api/subscription-cart/:username/checkout failed:', err);
+    res.status(500).json({ error: 'Something went wrong' });
   }
 });
 
@@ -1345,6 +2752,14 @@ app.post('/api/users/signup', async (req, res) => {
     if (password === username) {
       return res.status(400).json({ error: 'Password must be different from username' });
     }
+    const reservedError = reservedUsernameError(username);
+    if (reservedError) {
+      return res.status(400).json({ error: reservedError });
+    }
+    // This check keeps its specific wording on purpose: it is a real UX need
+    // on the signup form, and it only reveals whether one guessed username
+    // exists. Every other existence check in this file is generic now (see
+    // GET /api/users/:username).
     const existing = await usersCollection.findOne({ username });
     if (existing) {
       return res.status(400).json({ error: 'Username already exists' });
@@ -1362,12 +2777,16 @@ app.post('/api/users/signup', async (req, res) => {
       whatsapp,
       purchaseCount: 0,
       credits: 0,
+      // Default portal appearance settings
+      avatarStyle: 'default_boy', // or 'default_girl' if you add a gender field to signup later
+      portalTheme: 'classic',
       createdAt: new Date()
     };
     await usersCollection.insertOne(newUser);
     res.json({ success: true, user: sanitizeUser(newUser), token: signToken({ u: newUser.username, r: 'user' }) });
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    console.error('[500]', (res.req && res.req.method) || 'REQ', (res.req && res.req.originalUrl) || '', err);
+    res.status(500).json({ error: 'Something went wrong' });
   }
 });
 
@@ -1386,7 +2805,8 @@ app.post('/api/users/login', async (req, res) => {
     }
     res.json({ success: true, user: sanitizeUser(user), token: signToken({ u: user.username, r: 'user' }) });
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    console.error('[500]', (res.req && res.req.method) || 'REQ', (res.req && res.req.originalUrl) || '', err);
+    res.status(500).json({ error: 'Something went wrong' });
   }
 });
 
@@ -1405,9 +2825,279 @@ app.post('/api/users/verify-whatsapp', async (req, res) => {
     if (!user || normalize(user.whatsapp) !== normalize(whatsapp)) {
       return res.status(401).json({ success: false, error: 'That WhatsApp number does not match our records for this username.' });
     }
-    res.json({ success: true, resetToken: signResetToken(username) });
+    res.json({ success: true, resetToken: await signResetToken(username) });
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    console.error('[500]', (res.req && res.req.method) || 'REQ', (res.req && res.req.originalUrl) || '', err);
+    res.status(500).json({ error: 'Something went wrong' });
+  }
+});
+
+
+// ─── CUSTOMER PORTAL SETTINGS ──────────────────────────────────────
+// A customer may update their own password after proving they know the
+// current one. Their WhatsApp number deliberately has no self-service write
+// endpoint: it stays the verified identity/recovery number on the account.
+const USERNAME_CHANGE_INTERVAL_MS = 30 * 24 * 60 * 60 * 1000;
+
+// Names an ordinary signup or rename must never be able to take: a visitor
+// registered as "admin" or "support" would impersonate staff in every
+// customer list, review thread and chat that renders a username.
+const RESERVED_USERNAMES = new Set([
+  'admin', 'root', 'support', 'owner', 'system', 'help', 'official', 'staff', 'moderator', 'mod',
+]);
+function reservedUsernameError(username) {
+  return RESERVED_USERNAMES.has(String(username || '').trim().toLowerCase())
+    ? 'That username is not available — please choose another'
+    : null;
+}
+function usernameValidationError(username) {
+  const reservedError = reservedUsernameError(username);
+  if (reservedError) return reservedError;
+  if (!username || /\s/.test(username) || !/^[A-Za-z0-9]+$/.test(username)) {
+    return 'Username must not contain spaces or special characters';
+  }
+  if (!/[A-Za-z]/.test(username)) {
+    return "Username must include at least one letter — it can't be only numbers";
+  }
+  return null;
+}
+
+function passwordValidationError(password, username) {
+  if (!password || password.length < 8) return 'Password must be at least 8 characters';
+  if (!/^[A-Z]/.test(password)) return 'Password must start with a capital letter';
+  if (!/[0-9]/.test(password)) return 'Password must contain at least 1 number';
+  if (!/[^A-Za-z0-9]/.test(password)) return 'Password must contain at least 1 special character';
+  if (password === username) return 'Password must be different from username';
+  return null;
+}
+
+// The short list of previous names lets the settings screen tell a customer
+// whose request was just approved that they must sign in again under the new
+// name. It does not make the old name valid for normal portal actions.
+async function findCustomerSettingsUser(sessionUsername) {
+  return usersCollection.findOne({
+    $or: [{ username: sessionUsername }, { previousUsernames: sessionUsername }]
+  });
+}
+
+// A username appears in customer allocations and several customer-facing
+// ledgers. Keep every one in sync so an approved rename does not strand a
+// customer's subscriptions, credits, orders, cart, grants, or review.
+async function migrateUsernameReferences(oldUsername, newUsername) {
+  await Promise.all([
+    subscriptionsCollection.updateMany(
+      {},
+      { $set: { 'accounts.$[].screens.$[].customers.$[cust].username': newUsername } },
+      { arrayFilters: [{ 'cust.username': oldUsername }] }
+    ),
+    waitingCollection.updateMany({ username: oldUsername }, { $set: { username: newUsername } }),
+    customGrantsCollection.updateMany({ username: oldUsername }, { $set: { username: newUsername } }),
+    socialOrdersCollection.updateMany({ username: oldUsername }, { $set: { username: newUsername } }),
+    cartCollection.updateMany({ username: oldUsername }, { $set: { username: newUsername } }),
+    creditHistoryCollection.updateMany({ username: oldUsername }, { $set: { username: newUsername } }),
+    reviewsCollection.updateMany({ username: oldUsername }, { $set: { username: newUsername } })
+  ]);
+}
+
+app.get('/api/users/me/settings', requireUser, async (req, res) => {
+  try {
+    const user = await findCustomerSettingsUser(req.authUsername);
+    if (!user) return res.status(404).json({ error: 'User not found' });
+    const pending = await usernameChangeRequestsCollection.findOne({
+      oldUsername: user.username,
+      status: 'pending'
+    });
+    const lastRequestAt = user.usernameLastChangedAt || null;
+    const nextRequestAt = lastRequestAt ? new Date(new Date(lastRequestAt).getTime() + USERNAME_CHANGE_INTERVAL_MS) : null;
+    res.json({
+      username: user.username,
+      whatsapp: user.whatsapp || '',
+      usernameLastChangedAt: user.usernameLastChangedAt || null,
+      nextUsernameChangeRequestAt: nextRequestAt,
+      canRequestUsernameChange: !pending && (!nextRequestAt || nextRequestAt <= new Date()),
+      accountRenamed: user.username !== req.authUsername,
+      pendingUsernameChange: pending ? {
+        id: pending.id,
+        oldUsername: pending.oldUsername,
+        requestedUsername: pending.requestedUsername,
+        requestedAt: pending.requestedAt
+      } : null
+    });
+  } catch (err) {
+    console.error('[500]', (res.req && res.req.method) || 'REQ', (res.req && res.req.originalUrl) || '', err);
+    res.status(500).json({ error: 'Something went wrong' });
+  }
+});
+
+// Update portal appearance preferences (avatar and theme)
+app.put('/api/users/:username/appearance', requireSelfUserParam(), async (req, res) => {
+  try {
+    const { avatarStyle, portalTheme } = req.body || {};
+    const update = {};
+    
+    // Whitelist allowed values to prevent arbitrary string injection
+    const ALLOWED_AVATARS = ['default_boy', 'default_girl', 'ninja', 'robot', 'cat'];
+    const ALLOWED_THEMES = ['classic', 'hellokitty', 'spiderman', 'cod', 'ben10'];
+    
+    if (avatarStyle !== undefined) {
+      if (!ALLOWED_AVATARS.includes(avatarStyle)) return res.status(400).json({ error: 'Invalid avatar style' });
+      update.avatarStyle = avatarStyle;
+    }
+    if (portalTheme !== undefined) {
+      if (!ALLOWED_THEMES.includes(portalTheme)) return res.status(400).json({ error: 'Invalid portal theme' });
+      update.portalTheme = portalTheme;
+    }
+
+    if (Object.keys(update).length === 0) return res.status(400).json({ error: 'Nothing to update' });
+
+    await usersCollection.updateOne({ username: req.params.username }, { $set: update });
+    const updatedUser = await usersCollection.findOne({ username: req.params.username });
+    
+    res.json({ success: true, user: sanitizeUser(updatedUser) });
+  } catch (err) {
+    console.error('PUT /api/users/:username/appearance failed:', err);
+    res.status(500).json({ error: 'Something went wrong' });
+  }
+});
+
+app.put('/api/users/me/password', requireUser, customerSettingsRateLimit({ id: 'change-password', limit: 8, windowMs: 15 * 60 * 1000 }), async (req, res) => {
+  try {
+    const user = await findCustomerSettingsUser(req.authUsername);
+    if (!user) return res.status(404).json({ error: 'User not found' });
+    if (user.username !== req.authUsername) {
+      return res.status(409).json({ error: 'Your username was changed. Please sign in again with the approved username first.' });
+    }
+    const { currentPassword, newPassword } = req.body || {};
+    if (!currentPassword || !verifyCustomerPassword(currentPassword, user.password)) {
+      return res.status(401).json({ error: 'Your current password is incorrect' });
+    }
+    const validationError = passwordValidationError(newPassword, user.username);
+    if (validationError) return res.status(400).json({ error: validationError });
+    if (verifyCustomerPassword(newPassword, user.password)) return res.status(400).json({ error: 'New password must be different from your current password' });
+    await usersCollection.updateOne(
+      { _id: user._id },
+      { $set: { password: encryptCustomerPassword(newPassword), passwordChangedAt: new Date() } }
+    );
+    res.json({ success: true });
+  } catch (err) {
+    console.error('[500]', (res.req && res.req.method) || 'REQ', (res.req && res.req.originalUrl) || '', err);
+    res.status(500).json({ error: 'Something went wrong' });
+  }
+});
+
+app.post('/api/users/me/username-change-requests', requireUser, customerSettingsRateLimit({ id: 'username-change', limit: 5, windowMs: 24 * 60 * 60 * 1000 }), async (req, res) => {
+  try {
+    const user = await findCustomerSettingsUser(req.authUsername);
+    if (!user) return res.status(404).json({ error: 'User not found' });
+    if (user.username !== req.authUsername) {
+      return res.status(409).json({ error: 'Your username was changed. Please sign in again with the approved username first.' });
+    }
+    const requestedUsername = String((req.body || {}).username || '').trim();
+    if (requestedUsername === user.username) {
+      return res.status(400).json({ error: 'Choose a different username' });
+    }
+    const validationError = usernameValidationError(requestedUsername);
+    if (validationError) return res.status(400).json({ error: validationError });
+
+    const lastChangedAt = user.usernameLastChangedAt;
+    const nextRequestAt = lastChangedAt && new Date(new Date(lastChangedAt).getTime() + USERNAME_CHANGE_INTERVAL_MS);
+    if (nextRequestAt && nextRequestAt > new Date()) {
+      const daysLeft = Math.ceil((nextRequestAt.getTime() - Date.now()) / (24 * 60 * 60 * 1000));
+      return res.status(429).json({ error: `You can change your username once every 30 days. Try again in ${daysLeft} day${daysLeft === 1 ? '' : 's'}.`, nextRequestAt });
+    }
+    const clash = await usersCollection.findOne({ username: requestedUsername });
+    if (clash) return res.status(409).json({ error: 'That username is already taken' });
+
+    const now = new Date();
+    const pending = await usernameChangeRequestsCollection.findOne({ oldUsername: user.username, status: 'pending' });
+    if (pending) {
+      await usernameChangeRequestsCollection.updateOne({ id: pending.id, status: 'pending' }, { $set: { requestedUsername, requestedAt: now, whatsapp: user.whatsapp || '' } });
+      return res.json({ success: true, request: { ...pending, requestedUsername, requestedAt: now, whatsapp: user.whatsapp || '' } });
+    }
+    const request = { id: crypto.randomUUID(), oldUsername: user.username, requestedUsername, userId: String(user._id), whatsapp: user.whatsapp || '', status: 'pending', requestedAt: now };
+    await usernameChangeRequestsCollection.insertOne(request);
+    res.status(201).json({ success: true, request });
+  } catch (err) {
+    console.error('[500]', (res.req && res.req.method) || 'REQ', (res.req && res.req.originalUrl) || '', err);
+    res.status(500).json({ error: 'Something went wrong' });
+  }
+});
+
+app.get('/api/admin/username-change-requests', requireAccess('users', 'manageUsername'), async (req, res) => {
+  try {
+    const requests = await usernameChangeRequestsCollection.find({ status: 'pending' }).sort({ requestedAt: 1 }).toArray();
+    res.json(requests);
+  } catch (err) {
+    console.error('[500]', (res.req && res.req.method) || 'REQ', (res.req && res.req.originalUrl) || '', err);
+    res.status(500).json({ error: 'Something went wrong' });
+  }
+});
+
+app.post('/api/admin/username-change-requests/:id/approve', requireAccess('users', 'manageUsername'), async (req, res) => {
+  try {
+    const claimResult = await usernameChangeRequestsCollection.findOneAndUpdate(
+      { id: req.params.id, status: 'pending' },
+      { $set: { status: 'processing', processingAt: new Date() } },
+      { returnDocument: 'after' }
+    );
+    const request = claimResult && claimResult.value !== undefined ? claimResult.value : claimResult;
+    if (!request) return res.status(404).json({ error: 'This request is no longer pending' });
+
+    const user = await usersCollection.findOne({ username: request.oldUsername });
+    if (!user) {
+      await usernameChangeRequestsCollection.updateOne({ id: request.id }, { $set: { status: 'cancelled', reviewedAt: new Date(), reviewNote: 'The original username no longer exists.' } });
+      return res.status(409).json({ error: 'The customer account has changed since this request was made.' });
+    }
+    const clash = await usersCollection.findOne({ username: request.requestedUsername });
+    if (clash) {
+      await usernameChangeRequestsCollection.updateOne({ id: request.id, status: 'processing' }, { $set: { status: 'pending' }, $unset: { processingAt: '' } });
+      return res.status(409).json({ error: 'That requested username is now taken.' });
+    }
+
+    const now = new Date();
+    try {
+      const moved = await usersCollection.updateOne(
+        { _id: user._id, username: request.oldUsername },
+        {
+          $set: { username: request.requestedUsername, usernameLastChangedAt: now },
+          $addToSet: { previousUsernames: request.oldUsername }
+        }
+      );
+      if (moved.matchedCount === 0) throw new Error('The customer account changed before approval could finish.');
+      await migrateUsernameReferences(request.oldUsername, request.requestedUsername);
+      const reviewer = getAuth(req);
+      await usernameChangeRequestsCollection.updateOne(
+        { id: request.id },
+        { $set: { status: 'approved', approvedAt: now, reviewedAt: now, reviewedBy: reviewer?.u || 'admin' }, $unset: { processingAt: '' } }
+      );
+      const updated = await usersCollection.findOne({ _id: user._id });
+      res.json({ success: true, request: { ...request, status: 'approved', approvedAt: now }, user: sanitizeUser(updated) });
+    } catch (err) {
+      await usernameChangeRequestsCollection.updateOne(
+        { id: request.id, status: 'processing' },
+        { $set: { status: 'pending' }, $unset: { processingAt: '' } }
+      );
+      throw err;
+    }
+  } catch (err) {
+    console.error('[500]', (res.req && res.req.method) || 'REQ', (res.req && res.req.originalUrl) || '', err);
+    res.status(500).json({ error: 'Something went wrong' });
+  }
+});
+
+app.post('/api/admin/username-change-requests/:id/reject', requireAccess('users', 'manageUsername'), async (req, res) => {
+  try {
+    const result = await usernameChangeRequestsCollection.findOneAndUpdate(
+      { id: req.params.id, status: 'pending' },
+      { $set: { status: 'rejected', reviewedAt: new Date(), reviewedBy: getAuth(req)?.u || 'admin' } },
+      { returnDocument: 'after' }
+    );
+    const request = result && result.value !== undefined ? result.value : result;
+    if (!request) return res.status(404).json({ error: 'This request is no longer pending' });
+    res.json({ success: true, request });
+  } catch (err) {
+    console.error('[500]', (res.req && res.req.method) || 'REQ', (res.req && res.req.originalUrl) || '', err);
+    res.status(500).json({ error: 'Something went wrong' });
   }
 });
 
@@ -1420,30 +3110,47 @@ app.get('/api/users', requireAccess('users'), async (req, res) => {
     });
     res.json(sanitized);
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    console.error('[500]', (res.req && res.req.method) || 'REQ', (res.req && res.req.originalUrl) || '', err);
+    res.status(500).json({ error: 'Something went wrong' });
   }
 });
 
 app.get('/api/users/:username', async (req, res) => {
   try {
     const user = await usersCollection.findOne({ username: req.params.username });
-    if (!user) return res.status(404).json({ error: 'User not found' });
     const auth = getAuth(req);
-    const isOwner = auth && auth.r === 'user' && auth.u === user.username;
-    const isAdmin = auth && auth.r === 'admin';
-    if (isAdmin || isOwner) {
-      // Hand back the real password, decrypted — never the raw stored
-      // string. If it can't be decrypted (e.g. this account's password
-      // predates reversible encryption and is still an old one-way scrypt
-      // hash, which by design can never be turned back into plaintext),
-      // say so explicitly instead of leaking the hash itself: it would
-      // look like a password to whoever's viewing it, but isn't one.
-      const decrypted = decryptCustomerPassword(user.password);
-      return res.json({ ...user, password: decrypted, passwordAvailable: decrypted !== null });
+    const isOwner = !!(auth && auth.r === 'user' && user && auth.u === user.username);
+    const isAdmin = !!(auth && auth.r === 'admin');
+    // One uniform 401 for "no such user" AND "not allowed to see this one".
+    // A 404-for-missing / 200-for-existing pair (or any other difference
+    // between the two answers) would let anyone enumerate which usernames
+    // exist just by watching status codes.
+    if (!user || (!isOwner && !isAdmin)) {
+      return res.status(401).json({ error: 'Not authorized' });
     }
-    res.json(sanitizeUser(user));
+
+    // The encrypted password blob never leaves the server's key domain, not
+    // even to the account that owns it.
+    const { password: storedPassword, ...safeUser } = user;
+
+    if (isAdmin) {
+      // Only the admin gets the decrypted plaintext — a genuine operational
+      // need (the Credentials view). If it cannot be decrypted (e.g. the
+      // account predates reversible encryption and is still a one-way scrypt
+      // hash), say so explicitly instead of handing back the unusable hash
+      // as if it were a password.
+      const decrypted = decryptCustomerPassword(storedPassword);
+      return res.json({ ...safeUser, password: decrypted, passwordAvailable: decrypted !== null });
+    }
+
+    // Customer viewing their own profile: shape unchanged, no password field
+    // with a usable value in it. They already know their password — echoing
+    // it back only creates a leak surface (Network tab, extensions, error
+    // reporters).
+    res.json({ ...safeUser, password: null, passwordAvailable: false });
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    console.error('GET /api/users/:username failed:', err);
+    res.status(500).json({ error: 'Something went wrong' });
   }
 });
 
@@ -1459,19 +3166,25 @@ app.put('/api/users/:username/incrementPurchase', async (req, res) => {
     const updated = await usersCollection.findOne({ username: req.params.username });
     res.json(sanitizeUser(updated));
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    console.error('[500]', (res.req && res.req.method) || 'REQ', (res.req && res.req.originalUrl) || '', err);
+    res.status(500).json({ error: 'Something went wrong' });
   }
 });
 
 app.post('/api/users/:username/addCredits', requireAccess('users', 'addCredits'), async (req, res) => {
   try {
-    const { amount, reason } = req.body;
-    if (!amount || amount <= 0) {
+    const amount = Number(req.body.amount);
+    const { reason, isDemo } = req.body;
+    const isDemoFlag = Boolean(isDemo);
+    if (!Number.isSafeInteger(amount) || amount <= 0) {
       return res.status(400).json({ error: 'Invalid amount' });
     }
+    const updateOp = isDemoFlag
+      ? { $inc: { credits: amount }, $set: { hasDemoCredits: true, isDemo: true } }
+      : { $inc: { credits: amount } };
     const result = await usersCollection.findOneAndUpdate(
       { username: req.params.username },
-      { $inc: { credits: amount } },
+      updateOp,
       { returnDocument: 'after' }
     );
     const updated = result && result.value !== undefined ? result.value : result;
@@ -1486,13 +3199,15 @@ app.post('/api/users/:username/addCredits', requireAccess('users', 'addCredits')
       username: req.params.username,
       type: 'credit',
       amount: amount,
-      reason: reason || 'Credits added by admin',
+      reason: reason || (isDemoFlag ? 'Demo credits added by admin' : 'Credits added by admin'),
+      isDemo: isDemoFlag,
       balanceAfter: updated.credits,
       createdAt: new Date()
     });
     res.json(sanitizeUser(updated));
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    console.error('[500]', (res.req && res.req.method) || 'REQ', (res.req && res.req.originalUrl) || '', err);
+    res.status(500).json({ error: 'Something went wrong' });
   }
 });
 
@@ -1506,7 +3221,8 @@ app.get('/api/users/:username/credit-history', async (req, res) => {
       .toArray();
     res.json(list);
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    console.error('[500]', (res.req && res.req.method) || 'REQ', (res.req && res.req.originalUrl) || '', err);
+    res.status(500).json({ error: 'Something went wrong' });
   }
 });
 
@@ -1589,7 +3305,8 @@ app.post('/api/users/:username/deductCredits', async (req, res) => {
     });
     res.json(sanitizeUser(updated));
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    console.error('[500]', (res.req && res.req.method) || 'REQ', (res.req && res.req.originalUrl) || '', err);
+    res.status(500).json({ error: 'Something went wrong' });
   }
 });
 
@@ -1603,7 +3320,8 @@ app.delete('/api/users/:username', requireAccess('users', 'delete'), async (req,
     }
     res.json({ success: true });
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    console.error('[500]', (res.req && res.req.method) || 'REQ', (res.req && res.req.originalUrl) || '', err);
+    res.status(500).json({ error: 'Something went wrong' });
   }
 });
 
@@ -1616,7 +3334,7 @@ app.put('/api/users/:username', async (req, res) => {
     const { username: newUsername, password, whatsapp, credits, resetToken } = req.body;
 
     const auth = getAuth(req);
-    const authorized = (auth && auth.r === 'admin') || verifyResetToken(resetToken, oldUsername);
+    const authorized = (auth && auth.r === 'admin') || await verifyResetTokenAsync(resetToken, oldUsername);
     if (!authorized) {
       return res.status(401).json({ error: 'Not authorized to modify this account' });
     }
@@ -1625,6 +3343,8 @@ app.put('/api/users/:username', async (req, res) => {
     if (!existingUser) return res.status(404).json({ error: 'User not found' });
 
     if (newUsername && newUsername !== oldUsername) {
+      const renameError = usernameValidationError(newUsername);
+      if (renameError) return res.status(400).json({ error: renameError });
       const clash = await usersCollection.findOne({ username: newUsername });
       if (clash) return res.status(400).json({ error: 'That username is already taken' });
     }
@@ -1635,24 +3355,30 @@ app.put('/api/users/:username', async (req, res) => {
     if (whatsapp !== undefined) update.whatsapp = whatsapp;
     if (credits !== undefined) update.credits = credits;
 
+    const isUsernameChange = !!(newUsername && newUsername !== oldUsername);
     if (Object.keys(update).length > 0) {
-      await usersCollection.updateOne({ username: oldUsername }, { $set: update });
+      const operations = { $set: update };
+      if (isUsernameChange) operations.$addToSet = { previousUsernames: oldUsername };
+      await usersCollection.updateOne({ username: oldUsername }, operations);
     }
 
-    if (newUsername && newUsername !== oldUsername) {
-      await subscriptionsCollection.updateMany(
-        {},
-        { $set: { 'accounts.$[].screens.$[].customers.$[cust].username': newUsername } },
-        { arrayFilters: [{ 'cust.username': oldUsername }] }
-      );
+    if (isUsernameChange) {
+      await migrateUsernameReferences(oldUsername, newUsername);
     }
+
+    // Now that the change this token authorized has actually been applied,
+    // burn it: a single-use reset token cannot be replayed even though the raw
+    // token string may still be in a browser or a log somewhere.
+    // Admin-authenticated edits carry no token and need no burning.
+    if (!(auth && auth.r === 'admin') && resetToken) await consumeResetTokenAsync(resetToken);
 
     const finalUsername = (newUsername && newUsername !== oldUsername) ? newUsername : oldUsername;
     const updated = await usersCollection.findOne({ username: finalUsername });
     const { password: pw, ...sanitized } = updated;
     res.json(sanitized);
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    console.error('[500]', (res.req && res.req.method) || 'REQ', (res.req && res.req.originalUrl) || '', err);
+    res.status(500).json({ error: 'Something went wrong' });
   }
 });
 
@@ -1662,7 +3388,8 @@ app.get('/api/deals', async (req, res) => {
     const deals = await dealsCollection.find({}).toArray();
     res.json(deals);
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    console.error('[500]', (res.req && res.req.method) || 'REQ', (res.req && res.req.originalUrl) || '', err);
+    res.status(500).json({ error: 'Something went wrong' });
   }
 });
 
@@ -1671,7 +3398,8 @@ app.get('/api/deals/active', async (req, res) => {
     const deals = await dealsCollection.find({ active: true }).toArray();
     res.json(deals);
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    console.error('[500]', (res.req && res.req.method) || 'REQ', (res.req && res.req.originalUrl) || '', err);
+    res.status(500).json({ error: 'Something went wrong' });
   }
 });
 
@@ -1715,7 +3443,8 @@ app.post('/api/deals', requireAccess('deals', 'add'), async (req, res) => {
     await dealsCollection.insertOne(newDeal);
     res.json(newDeal);
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    console.error('[500]', (res.req && res.req.method) || 'REQ', (res.req && res.req.originalUrl) || '', err);
+    res.status(500).json({ error: 'Something went wrong' });
   }
 });
 
@@ -1745,7 +3474,8 @@ app.put('/api/deals/:id', requireAccess('deals', 'edit'), async (req, res) => {
     const updated = await dealsCollection.findOne({ id: req.params.id });
     res.json(updated);
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    console.error('[500]', (res.req && res.req.method) || 'REQ', (res.req && res.req.originalUrl) || '', err);
+    res.status(500).json({ error: 'Something went wrong' });
   }
 });
 
@@ -1757,7 +3487,8 @@ app.delete('/api/deals/:id', requireAccess('deals', 'delete'), async (req, res) 
     }
     res.json({ success: true });
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    console.error('[500]', (res.req && res.req.method) || 'REQ', (res.req && res.req.originalUrl) || '', err);
+    res.status(500).json({ error: 'Something went wrong' });
   }
 });
 
@@ -1771,7 +3502,8 @@ app.get('/api/social-services', async (req, res) => {
     const platforms = await socialServicesCollection.find({}).toArray();
     res.json(platforms);
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    console.error('[500]', (res.req && res.req.method) || 'REQ', (res.req && res.req.originalUrl) || '', err);
+    res.status(500).json({ error: 'Something went wrong' });
   }
 });
 
@@ -1785,7 +3517,8 @@ app.post('/api/social-services', requireAccess('social', 'manageServices'), asyn
     await socialServicesCollection.insertOne(platform);
     res.json(platform);
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    console.error('[500]', (res.req && res.req.method) || 'REQ', (res.req && res.req.originalUrl) || '', err);
+    res.status(500).json({ error: 'Something went wrong' });
   }
 });
 
@@ -1802,7 +3535,8 @@ app.put('/api/social-services/:id', requireAccess('social', 'manageServices'), a
     const updated = await socialServicesCollection.findOne({ id: req.params.id });
     res.json(updated);
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    console.error('[500]', (res.req && res.req.method) || 'REQ', (res.req && res.req.originalUrl) || '', err);
+    res.status(500).json({ error: 'Something went wrong' });
   }
 });
 
@@ -1812,7 +3546,8 @@ app.delete('/api/social-services/:id', requireAccess('social', 'manageServices')
     if (result.deletedCount === 0) return res.status(404).json({ error: 'Platform not found' });
     res.json({ success: true });
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    console.error('[500]', (res.req && res.req.method) || 'REQ', (res.req && res.req.originalUrl) || '', err);
+    res.status(500).json({ error: 'Something went wrong' });
   }
 });
 
@@ -1837,7 +3572,8 @@ app.post('/api/social-services/:id/services', requireAccess('social', 'manageSer
     const updated = await socialServicesCollection.findOne({ id: req.params.id });
     res.json(updated);
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    console.error('[500]', (res.req && res.req.method) || 'REQ', (res.req && res.req.originalUrl) || '', err);
+    res.status(500).json({ error: 'Something went wrong' });
   }
 });
 
@@ -1861,7 +3597,8 @@ app.put('/api/social-services/:id/services/:serviceId', requireAccess('social', 
     const updated = await socialServicesCollection.findOne({ id: req.params.id });
     res.json(updated);
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    console.error('[500]', (res.req && res.req.method) || 'REQ', (res.req && res.req.originalUrl) || '', err);
+    res.status(500).json({ error: 'Something went wrong' });
   }
 });
 
@@ -1874,7 +3611,8 @@ app.delete('/api/social-services/:id/services/:serviceId', requireAccess('social
     const updated = await socialServicesCollection.findOne({ id: req.params.id });
     res.json(updated);
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    console.error('[500]', (res.req && res.req.method) || 'REQ', (res.req && res.req.originalUrl) || '', err);
+    res.status(500).json({ error: 'Something went wrong' });
   }
 });
 
@@ -1906,7 +3644,8 @@ app.post('/api/social-services/:id/services/:serviceId/variations', requireAcces
     const updated = await socialServicesCollection.findOne({ id: req.params.id });
     res.json(updated);
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    console.error('[500]', (res.req && res.req.method) || 'REQ', (res.req && res.req.originalUrl) || '', err);
+    res.status(500).json({ error: 'Something went wrong' });
   }
 });
 
@@ -1934,7 +3673,8 @@ app.put('/api/social-services/:id/services/:serviceId/variations/:variationId', 
     const updated = await socialServicesCollection.findOne({ id: req.params.id });
     res.json(updated);
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    console.error('[500]', (res.req && res.req.method) || 'REQ', (res.req && res.req.originalUrl) || '', err);
+    res.status(500).json({ error: 'Something went wrong' });
   }
 });
 
@@ -1949,7 +3689,8 @@ app.delete('/api/social-services/:id/services/:serviceId/variations/:variationId
     const updated = await socialServicesCollection.findOne({ id: req.params.id });
     res.json(updated);
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    console.error('[500]', (res.req && res.req.method) || 'REQ', (res.req && res.req.originalUrl) || '', err);
+    res.status(500).json({ error: 'Something went wrong' });
   }
 });
 
@@ -1962,7 +3703,8 @@ app.get('/api/social-orders', requireAccess('social'), async (req, res) => {
     const orders = await socialOrdersCollection.find({}).sort({ createdAt: -1 }).toArray();
     res.json(orders);
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    console.error('[500]', (res.req && res.req.method) || 'REQ', (res.req && res.req.originalUrl) || '', err);
+    res.status(500).json({ error: 'Something went wrong' });
   }
 });
 
@@ -1992,7 +3734,8 @@ app.post('/api/social-orders', async (req, res) => {
     await socialOrdersCollection.insertOne(order);
     res.json(order);
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    console.error('[500]', (res.req && res.req.method) || 'REQ', (res.req && res.req.originalUrl) || '', err);
+    res.status(500).json({ error: 'Something went wrong' });
   }
 });
 
@@ -2004,7 +3747,8 @@ app.get('/api/social-orders/user/:username', async (req, res) => {
     const orders = await socialOrdersCollection.find({ username: req.params.username }).sort({ createdAt: -1 }).toArray();
     res.json(orders);
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    console.error('[500]', (res.req && res.req.method) || 'REQ', (res.req && res.req.originalUrl) || '', err);
+    res.status(500).json({ error: 'Something went wrong' });
   }
 });
 
@@ -2018,7 +3762,8 @@ app.put('/api/social-orders/:id', requireAccess('social', 'manageOrders'), async
     const updated = await socialOrdersCollection.findOne({ id: req.params.id });
     res.json(updated);
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    console.error('[500]', (res.req && res.req.method) || 'REQ', (res.req && res.req.originalUrl) || '', err);
+    res.status(500).json({ error: 'Something went wrong' });
   }
 });
 
@@ -2028,7 +3773,8 @@ app.delete('/api/social-orders/:id', requireAccess('social', 'manageOrders'), as
     if (result.deletedCount === 0) return res.status(404).json({ error: 'Order not found' });
     res.json({ success: true });
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    console.error('[500]', (res.req && res.req.method) || 'REQ', (res.req && res.req.originalUrl) || '', err);
+    res.status(500).json({ error: 'Something went wrong' });
   }
 });
 
@@ -2043,7 +3789,8 @@ app.get('/api/cart/:username', async (req, res) => {
     const items = await cartCollection.find({ username: req.params.username }).sort({ createdAt: 1 }).toArray();
     res.json(items);
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    console.error('[500]', (res.req && res.req.method) || 'REQ', (res.req && res.req.originalUrl) || '', err);
+    res.status(500).json({ error: 'Something went wrong' });
   }
 });
 
@@ -2070,7 +3817,8 @@ app.post('/api/cart', async (req, res) => {
     const items = await cartCollection.find({ username }).sort({ createdAt: 1 }).toArray();
     res.json(items);
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    console.error('[500]', (res.req && res.req.method) || 'REQ', (res.req && res.req.originalUrl) || '', err);
+    res.status(500).json({ error: 'Something went wrong' });
   }
 });
 
@@ -2080,7 +3828,8 @@ app.delete('/api/cart/:username/:itemId', async (req, res) => {
     const items = await cartCollection.find({ username: req.params.username }).sort({ createdAt: 1 }).toArray();
     res.json(items);
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    console.error('[500]', (res.req && res.req.method) || 'REQ', (res.req && res.req.originalUrl) || '', err);
+    res.status(500).json({ error: 'Something went wrong' });
   }
 });
 
@@ -2181,13 +3930,16 @@ app.post('/api/cart/:username/checkout', async (req, res) => {
 
     res.json({ user: sanitizeUser(updated), orders });
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    console.error('[500]', (res.req && res.req.method) || 'REQ', (res.req && res.req.originalUrl) || '', err);
+    res.status(500).json({ error: 'Something went wrong' });
   }
 });
 
 
 // ---- OTP ----
-app.post('/api/otp/generate', async (req, res) => {
+// Only the admin (or a manager granted the OTP section) may mint an OTP.
+// The customer never generates their own — the admin relays it.
+app.post('/api/otp/generate', requireAccess('otp'), rateLimit({ id: 'otp-generate', limit: 10, windowMs: 5 * 60 * 1000, key: ipIdentifierOnly(req => req.body && req.body.userIdentifier) }), async (req, res) => {
   try {
     const { userIdentifier, description } = req.body;
     const otp = String(Math.floor(1000 + Math.random() * 9000));
@@ -2208,7 +3960,8 @@ app.post('/api/otp/generate', async (req, res) => {
     console.log(`✅ OTP generated: ${otp} for ${userIdentifier} - ${description}`);
     res.json({ success: true, otpId: newOTP.id });
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    console.error('[500]', (res.req && res.req.method) || 'REQ', (res.req && res.req.originalUrl) || '', err);
+    res.status(500).json({ error: 'Something went wrong' });
   }
 });
 
@@ -2230,7 +3983,8 @@ app.post('/api/otp/verify', async (req, res) => {
     console.log(`✅ OTP ${otp} verified`);
     res.json({ success: true });
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    console.error('[500]', (res.req && res.req.method) || 'REQ', (res.req && res.req.originalUrl) || '', err);
+    res.status(500).json({ error: 'Something went wrong' });
   }
 });
 
@@ -2242,7 +3996,8 @@ app.get('/api/otp/list', requireAccess('otp'), async (req, res) => {
       .toArray();
     res.json(list);
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    console.error('[500]', (res.req && res.req.method) || 'REQ', (res.req && res.req.originalUrl) || '', err);
+    res.status(500).json({ error: 'Something went wrong' });
   }
 });
 
@@ -2252,7 +4007,8 @@ app.get('/api/promotions', async (req, res) => {
     const promos = await promotionsCollection.find({}).toArray();
     res.json(promos);
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    console.error('[500]', (res.req && res.req.method) || 'REQ', (res.req && res.req.originalUrl) || '', err);
+    res.status(500).json({ error: 'Something went wrong' });
   }
 });
 
@@ -2276,7 +4032,8 @@ app.post('/api/promotions', requireAccess('promotions', 'add'), async (req, res)
     await promotionsCollection.insertOne(newPromo);
     res.json(newPromo);
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    console.error('[500]', (res.req && res.req.method) || 'REQ', (res.req && res.req.originalUrl) || '', err);
+    res.status(500).json({ error: 'Something went wrong' });
   }
 });
 
@@ -2297,7 +4054,8 @@ app.put('/api/promotions/:id', requireAccess('promotions', 'edit'), async (req, 
     const updated = await promotionsCollection.findOne({ id: req.params.id });
     res.json(updated);
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    console.error('[500]', (res.req && res.req.method) || 'REQ', (res.req && res.req.originalUrl) || '', err);
+    res.status(500).json({ error: 'Something went wrong' });
   }
 });
 
@@ -2309,7 +4067,8 @@ app.delete('/api/promotions/:id', requireAccess('promotions', 'delete'), async (
     }
     res.json({ success: true });
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    console.error('[500]', (res.req && res.req.method) || 'REQ', (res.req && res.req.originalUrl) || '', err);
+    res.status(500).json({ error: 'Something went wrong' });
   }
 });
 
@@ -2350,7 +4109,8 @@ app.get('/api/waiting', async (req, res) => {
     }
     return res.status(401).json({ error: 'Admin login required' });
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    console.error('[500]', (res.req && res.req.method) || 'REQ', (res.req && res.req.originalUrl) || '', err);
+    res.status(500).json({ error: 'Something went wrong' });
   }
 });
 
@@ -2369,7 +4129,9 @@ app.post('/api/waiting', async (req, res) => {
       quantity, linkType, linkValue, price
     } = req.body;
     if (!subscriptionName || !username || !whatsapp) {
-      console.error('POST /api/waiting rejected (missing field):', JSON.stringify(req.body));
+      // Log which field was missing, never the body itself: it carries the
+      // customer's name, WhatsApp number and e-mail.
+      console.error('POST /api/waiting rejected — missing subscriptionName/username/whatsapp', JSON.stringify({ fields: Object.keys(req.body || {}) }));
       return res.status(400).json({ error: 'subscriptionName, username and whatsapp are required' });
     }
 
@@ -2408,7 +4170,8 @@ app.post('/api/waiting', async (req, res) => {
     await waitingCollection.insertOne(entry);
     res.json(entry);
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    console.error('[500]', (res.req && res.req.method) || 'REQ', (res.req && res.req.originalUrl) || '', err);
+    res.status(500).json({ error: 'Something went wrong' });
   }
 });
 
@@ -2420,7 +4183,8 @@ app.delete('/api/waiting/:id', requireAccess('waiting', 'delete'), async (req, r
     }
     res.json({ success: true });
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    console.error('[500]', (res.req && res.req.method) || 'REQ', (res.req && res.req.originalUrl) || '', err);
+    res.status(500).json({ error: 'Something went wrong' });
   }
 });
 
@@ -2434,7 +4198,8 @@ app.get('/api/reviews', async (req, res) => {
     const list = await reviewsCollection.find({}).sort({ createdAt: -1 }).toArray();
     res.json(list);
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    console.error('[500]', (res.req && res.req.method) || 'REQ', (res.req && res.req.originalUrl) || '', err);
+    res.status(500).json({ error: 'Something went wrong' });
   }
 });
 
@@ -2464,6 +4229,15 @@ app.post('/api/reviews', async (req, res) => {
       if (!username) {
         return res.status(400).json({ error: 'Please enter your name' });
       }
+      if (username.length > 32) {
+        return res.status(400).json({ error: 'That name is too long' });
+      }
+      // Anonymous reviewers may not post as staff: "Admin" under a five-star
+      // review is a trust signal a visitor cannot verify.
+      const RESERVED_AUTHOR = /^(admin|administrator|owner|staff|support|zetlify|official|moderator|mod|help|team|ceo)$/i;
+      if (RESERVED_AUTHOR.test(username)) {
+        return res.status(400).json({ error: 'That name is reserved — please use your own name' });
+      }
     }
 
     const now = new Date().toISOString();
@@ -2478,7 +4252,8 @@ app.post('/api/reviews', async (req, res) => {
     await reviewsCollection.insertOne(doc);
     res.json(doc);
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    console.error('[500]', (res.req && res.req.method) || 'REQ', (res.req && res.req.originalUrl) || '', err);
+    res.status(500).json({ error: 'Something went wrong' });
   }
 });
 
@@ -2511,7 +4286,8 @@ app.post('/api/reviews/admin', requireAdmin, async (req, res) => {
     await reviewsCollection.insertOne(doc);
     res.json(doc);
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    console.error('[500]', (res.req && res.req.method) || 'REQ', (res.req && res.req.originalUrl) || '', err);
+    res.status(500).json({ error: 'Something went wrong' });
   }
 });
 
@@ -2527,7 +4303,8 @@ app.delete('/api/reviews/:id', requireAdmin, async (req, res) => {
     }
     res.json({ success: true });
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    console.error('[500]', (res.req && res.req.method) || 'REQ', (res.req && res.req.originalUrl) || '', err);
+    res.status(500).json({ error: 'Something went wrong' });
   }
 });
 
@@ -2537,7 +4314,8 @@ app.get('/api/faqs', async (req, res) => {
     const list = await faqsCollection.find({}).sort({ createdAt: 1 }).toArray();
     res.json(list);
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    console.error('[500]', (res.req && res.req.method) || 'REQ', (res.req && res.req.originalUrl) || '', err);
+    res.status(500).json({ error: 'Something went wrong' });
   }
 });
 
@@ -2557,7 +4335,8 @@ app.post('/api/faqs', requireAccess('faqs', 'add'), async (req, res) => {
     await faqsCollection.insertOne(entry);
     res.json(entry);
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    console.error('[500]', (res.req && res.req.method) || 'REQ', (res.req && res.req.originalUrl) || '', err);
+    res.status(500).json({ error: 'Something went wrong' });
   }
 });
 
@@ -2569,7 +4348,8 @@ app.delete('/api/faqs/:id', requireAccess('faqs', 'delete'), async (req, res) =>
     }
     res.json({ success: true });
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    console.error('[500]', (res.req && res.req.method) || 'REQ', (res.req && res.req.originalUrl) || '', err);
+    res.status(500).json({ error: 'Something went wrong' });
   }
 });
 
@@ -2587,7 +4367,8 @@ app.get('/api/notices', async (req, res) => {
     const list = await noticesCollection.find({}).sort({ createdAt: -1 }).toArray();
     res.json(list);
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    console.error('[500]', (res.req && res.req.method) || 'REQ', (res.req && res.req.originalUrl) || '', err);
+    res.status(500).json({ error: 'Something went wrong' });
   }
 });
 
@@ -2601,7 +4382,8 @@ app.post('/api/notices', requireAccess('broadcast', 'send'), async (req, res) =>
     await noticesCollection.insertOne(entry);
     res.json(entry);
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    console.error('[500]', (res.req && res.req.method) || 'REQ', (res.req && res.req.originalUrl) || '', err);
+    res.status(500).json({ error: 'Something went wrong' });
   }
 });
 
@@ -2613,7 +4395,8 @@ app.delete('/api/notices/:id', requireAccess('broadcast', 'delete'), async (req,
     if (result.deletedCount === 0) return res.status(404).json({ error: 'Notice not found' });
     res.json({ success: true });
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    console.error('[500]', (res.req && res.req.method) || 'REQ', (res.req && res.req.originalUrl) || '', err);
+    res.status(500).json({ error: 'Something went wrong' });
   }
 });
 
@@ -2708,7 +4491,8 @@ app.get('/api/my-notes', async (req, res) => {
     combined.sort((a, b) => new Date(b.date) - new Date(a.date));
     res.json(combined);
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    console.error('[500]', (res.req && res.req.method) || 'REQ', (res.req && res.req.originalUrl) || '', err);
+    res.status(500).json({ error: 'Something went wrong' });
   }
 });
 
@@ -2731,7 +4515,7 @@ app.get('/api/custom-grants', async (req, res) => {
       // username.
       const canSeeCreds = !!auth && (auth.r === 'admin' || auth.u === username);
       const list = await customGrantsCollection.find({ username }).sort({ createdAt: -1 }).toArray();
-      const sanitized = list.map(({ costPerMonth, sellingPrice, matchedSubscriptionId, password, ...rest }) =>
+      const sanitized = list.map(({ costPerMonth, matchedSubscriptionId, password, ...rest }) =>
         canSeeCreds ? { ...rest, password } : rest);
       return res.json(sanitized);
     }
@@ -2741,7 +4525,8 @@ app.get('/api/custom-grants', async (req, res) => {
     const list = await customGrantsCollection.find({}).sort({ createdAt: -1 }).toArray();
     res.json(list);
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    console.error('[500]', (res.req && res.req.method) || 'REQ', (res.req && res.req.originalUrl) || '', err);
+    res.status(500).json({ error: 'Something went wrong' });
   }
 });
 
@@ -2749,11 +4534,26 @@ app.post('/api/custom-grants', requireAccess('waiting', 'grant'), async (req, re
   try {
     const {
       username, name, whatsapp, subscriptionName, email, password, notes,
-      months, days, matchedSubscriptionId, costPerMonth, sellingPrice
+      months, days, matchedSubscriptionId, costPerMonth, sellingPrice,
+      purchasedAt, sourceWaitingId, isDemo
     } = req.body;
     if (!username || !subscriptionName || !subscriptionName.trim()) {
       return res.status(400).json({ error: 'username and subscriptionName are required' });
     }
+    if (sourceWaitingId) {
+      const existingGrant = await customGrantsCollection.findOne({ sourceWaitingId, username });
+      if (existingGrant) return res.json(existingGrant);
+    }
+
+    const buyerUser = await usersCollection.findOne({ username });
+    const hasDemoCreditHistory = !(buyerUser && (buyerUser.hasDemoCredits || buyerUser.isDemo))
+      ? !!(await creditHistoryCollection.findOne({ username, type: 'credit', isDemo: true }))
+      : true;
+    const isDemoGrant = Boolean(
+      isDemo ||
+      (buyerUser && (buyerUser.hasDemoCredits || buyerUser.isDemo)) ||
+      hasDemoCreditHistory
+    );
 
     // "Already listed" means: trust that catalog subscription's own
     // cost/selling price for the income calculation rather than whatever
@@ -2767,7 +4567,7 @@ app.post('/api/custom-grants', requireAccess('waiting', 'grant'), async (req, re
         finalCostPerMonth = matched.costPerMonth || 0;
         finalSellingPrice = matched.sellingPrice || 0;
       }
-    } else if (!costPerMonth && !sellingPrice) {
+    } else if (!isDemoGrant && !costPerMonth && !sellingPrice) {
       return res.status(400).json({ error: 'Cost and selling price are required for a subscription not in your catalog' });
     }
 
@@ -2791,13 +4591,16 @@ app.post('/api/custom-grants', requireAccess('waiting', 'grant'), async (req, re
       matchedSubscriptionId: matchedSubscriptionId || null,
       costPerMonth: finalCostPerMonth,
       sellingPrice: finalSellingPrice,
-      purchasedAt: now.toISOString(),
+      purchasedAt: purchasedAt || now.toISOString(),
+      sourceWaitingId: sourceWaitingId || null,
+      isDemo: isDemoGrant,
       createdAt: now
     };
     await customGrantsCollection.insertOne(entry);
     res.json(entry);
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    console.error('[500]', (res.req && res.req.method) || 'REQ', (res.req && res.req.originalUrl) || '', err);
+    res.status(500).json({ error: 'Something went wrong' });
   }
 });
 
@@ -2809,7 +4612,90 @@ app.delete('/api/custom-grants/:id', requireAccess('waiting', 'grant'), async (r
     }
     res.json({ success: true });
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    console.error('[500]', (res.req && res.req.method) || 'REQ', (res.req && res.req.originalUrl) || '', err);
+    res.status(500).json({ error: 'Something went wrong' });
+  }
+});
+
+app.post('/api/custom-grants/:id/renew', async (req, res) => {
+  try {
+    const auth = getAuth(req);
+    if (!auth) return res.status(401).json({ error: 'Authentication required' });
+
+    const grant = await customGrantsCollection.findOne({ id: req.params.id });
+    if (!grant) return res.status(404).json({ error: 'Custom grant not found' });
+
+    if (auth.r !== 'user' || auth.u !== grant.username) {
+      return res.status(403).json({ error: 'You can only renew your own subscription' });
+    }
+
+    const { purchaseId } = req.body || {};
+    const renewMonths = Number(grant.months) || 0;
+    const renewDays = renewMonths > 0 ? 0 : (Number(grant.days) || 30);
+    const perMonth = Number(grant.sellingPrice) || 0;
+    const price = renewMonths > 0
+      ? Math.round(perMonth * renewMonths)
+      : Math.round(perMonth * (renewDays / 30));
+    if (!price || price <= 0) {
+      return res.status(400).json({ error: "This subscription doesn't have a valid renewal price set — contact support." });
+    }
+
+    const key = purchaseId ? `renew-custom-grant:${grant.id}:${purchaseId}` : null;
+    const claimed = await claimIdempotencyKey(key);
+    if (!claimed) {
+      const current = await usersCollection.findOne({ username: grant.username });
+      const freshGrant = await customGrantsCollection.findOne({ id: grant.id });
+      return res.json({ success: true, newExpiryDate: freshGrant?.expiryDate, newBalance: current?.credits, amountCharged: price });
+    }
+
+    const chargeResult = await usersCollection.findOneAndUpdate(
+      { username: grant.username, credits: { $gte: price } },
+      { $inc: { credits: -price } },
+      { returnDocument: 'after' }
+    );
+    const chargedUser = chargeResult && chargeResult.value !== undefined ? chargeResult.value : chargeResult;
+    if (!chargedUser) {
+      const user = await usersCollection.findOne({ username: grant.username });
+      if (key) await processedPurchasesCollection.deleteOne({ _id: key });
+      if (!user) return res.status(404).json({ error: 'User not found' });
+      return res.status(400).json({ error: `Not enough credits — renewing costs RS ${price}, you have RS ${user.credits}.` });
+    }
+
+    const now = new Date();
+    now.setHours(0, 0, 0, 0);
+    const currentExpiry = grant.expiryDate ? new Date(grant.expiryDate) : now;
+    const base = currentExpiry > now ? currentExpiry : now;
+    const newExpiry = new Date(base);
+    if (renewMonths > 0) newExpiry.setMonth(newExpiry.getMonth() + renewMonths);
+    else newExpiry.setDate(newExpiry.getDate() + renewDays);
+    const newExpiryDate = newExpiry.toISOString().split('T')[0];
+
+    const extendResult = await customGrantsCollection.updateOne(
+      { id: grant.id },
+      { $set: { expiryDate: newExpiryDate } }
+    );
+
+    if (extendResult.matchedCount === 0 || extendResult.modifiedCount === 0) {
+      await usersCollection.updateOne({ username: grant.username }, { $inc: { credits: price } });
+      if (key) await processedPurchasesCollection.deleteOne({ _id: key });
+      return res.status(404).json({ error: 'Could not renew — that custom grant no longer exists. You have not been charged.' });
+    }
+
+    await creditHistoryCollection.insertOne({
+      id: crypto.randomUUID(),
+      username: grant.username,
+      type: 'debit',
+      amount: price,
+      reason: `Renewed ${grant.subscriptionName} (custom grant)`,
+      purchaseId: purchaseId || null,
+      balanceAfter: chargedUser.credits,
+      createdAt: new Date()
+    });
+
+    res.json({ success: true, newExpiryDate, newBalance: chargedUser.credits, amountCharged: price });
+  } catch (err) {
+    console.error('[500]', (res.req && res.req.method) || 'REQ', (res.req && res.req.originalUrl) || '', err);
+    res.status(500).json({ error: 'Something went wrong' });
   }
 });
 
@@ -2843,102 +4729,161 @@ app.get('/api/income', requireAccess('income'), async (req, res) => {
       startDate = new Date(0);
     }
 
+    const overlapDays = (aStart, aEnd, bStart, bEnd) => {
+      const start = new Date(Math.max(aStart.getTime(), bStart.getTime()));
+      const end = new Date(Math.min(aEnd.getTime(), bEnd.getTime()));
+      if (start >= end) return 0;
+      return Math.max(0, (end - start) / 86400000);
+    };
+
+    const durationDays = (start, end) => {
+      if (!start || !end) return 30;
+      const days = (end.getTime() - start.getTime()) / 86400000;
+      return Math.max(1, days);
+    };
+
+    const getOrderPrice = (sub, entry) => {
+      const months = Number(entry?.months) || 0;
+      const days = Number(entry?.days) || 0;
+      const base = Number(sub?.sellingPrice) || 0;
+      if (sub?.type === 'netflix' && months > 0) {
+        return getNetflixPriceServer(sub, Number(entry?.screens) || 1, months);
+      }
+      if (months > 0) return Math.round(base * months);
+      if (days > 0) return Math.round(base * (days / 30));
+      return Math.round(base);
+    };
+
+    const getProratedOrderValue = (sub, entry, queryStart, queryEnd) => {
+      const months = Number(entry?.months) || 0;
+      const days = Number(entry?.days) || 0;
+      const totalDays = months > 0 ? months * 30 : (days > 0 ? days : 30);
+      const purchaseDate = entry?.purchasedAt ? new Date(entry.purchasedAt) : null;
+      const expiryDate = entry?.expiryDate ? new Date(entry.expiryDate) : null;
+      let start = purchaseDate;
+      let end = expiryDate;
+
+      if (!start && end && totalDays > 0) {
+        start = new Date(end);
+        start.setDate(start.getDate() - totalDays);
+      }
+      if (!end && start && totalDays > 0) {
+        end = new Date(start);
+        end.setDate(end.getDate() + totalDays);
+      }
+      if (!start || !end || Number.isNaN(start.getTime()) || Number.isNaN(end.getTime())) {
+        return 0;
+      }
+
+      const overlap = overlapDays(start, end, queryStart, queryEnd);
+      if (overlap <= 0) return 0;
+      const totalValue = getOrderPrice(sub, entry);
+      const totalSpan = durationDays(start, end);
+      return totalValue * (overlap / totalSpan);
+    };
+
+    const getAccountCostForWindow = (account, subCost, queryStart, queryEnd) => {
+      const purchaseDate = account?.purchaseDate ? new Date(account.purchaseDate) : null;
+      if (!purchaseDate || Number.isNaN(purchaseDate.getTime())) {
+        return 0;
+      }
+      const monthlyCost = Number(subCost) || 0;
+      if (!monthlyCost) return 0;
+
+      let cycleStart = new Date(purchaseDate);
+      let total = 0;
+      let iterations = 0;
+      while (cycleStart < queryEnd && iterations < 1500) {
+        const cycleEnd = new Date(cycleStart);
+        cycleEnd.setDate(cycleEnd.getDate() + 30);
+        const overlap = overlapDays(cycleStart, cycleEnd, queryStart, queryEnd);
+        if (overlap > 0) {
+          total += monthlyCost * (overlap / 30);
+        }
+        cycleStart = new Date(cycleStart);
+        cycleStart.setDate(cycleStart.getDate() + 30);
+        iterations += 1;
+      }
+      return total;
+    };
+
     const subs = await subscriptionsCollection.find({}).toArray();
     let totalRevenue = 0, totalCost = 0;
     let customers = [];
     let revenueByType = {}, costByType = {};
-    // Per-subscription-document cost breakdown, so an inflated total is
-    // easy to trace back to exactly which subscription has more accounts
-    // saved against it than expected (e.g. leftover duplicates).
     let subscriptionBreakdown = [];
 
     subs.forEach(sub => {
-      // No accounts on this subscription at all -> nothing to have cost you
-      // money for, so it's skipped entirely and never counted.
-      if (!sub.accounts || sub.accounts.length === 0) return;
+      const realAccounts = (sub.accounts || []).filter(acc => !acc.isDemo);
+      if (realAccounts.length === 0) return;
 
-      const costPerMonth = sub.costPerMonth || 0;
-      const sellingPrice = sub.sellingPrice || 0;
+      const costPerMonth = Number(sub.costPerMonth) || 0;
       const subType = sub.type;
+      const totalAccountCost = realAccounts.reduce((sum, acc) => {
+        const amount = getAccountCostForWindow(acc, costPerMonth, startDate, endDate);
+        return sum + amount;
+      }, 0);
 
-      // Cost is a flat, recurring amount per ACCOUNT you maintain (what you
-      // actually pay the provider for it) — completely independent of how
-      // many customers you've put on it or which reporting period is
-      // selected. Adding another customer to an existing account must NOT
-      // increase this; only adding another account does.
-      const accountsCost = sub.accounts.length * costPerMonth;
-      totalCost += accountsCost;
-      costByType[subType] = (costByType[subType] || 0) + accountsCost;
+      totalCost += totalAccountCost;
+      costByType[subType] = (costByType[subType] || 0) + totalAccountCost;
       subscriptionBreakdown.push({
         subscriptionId: sub.id,
         name: sub.name,
         type: subType,
-        accountsCount: sub.accounts.length,
+        accountsCount: realAccounts.length,
         costPerAccount: costPerMonth,
-        totalCost: accountsCost,
-        accountEmails: sub.accounts.map(a => a.email).filter(Boolean)
+        totalCost: totalAccountCost,
+        accountEmails: realAccounts.map(a => a.email).filter(Boolean)
       });
 
-      sub.accounts.forEach(acc => {
-        acc.screens.forEach(screen => {
-          if (screen.customers && screen.customers.length > 0) {
-            screen.customers.forEach(c => {
-              const expiryDate = c.expiryDate ? new Date(c.expiryDate) : null;
-              const purchaseDate = c.purchasedAt ? new Date(c.purchasedAt) : null;
-
-              if (expiryDate && expiryDate < now) return;
-
-              if (purchaseDate && (purchaseDate < startDate || purchaseDate > endDate)) return;
-              if (!purchaseDate) {
-                const months = c.months || 1;
-                const estPurchase = new Date(expiryDate);
-                estPurchase.setMonth(estPurchase.getMonth() - months);
-                if (estPurchase < startDate || estPurchase > endDate) return;
-              }
-
-              const months = c.months || 1;
-              const revenue = sellingPrice * months;
-
-              totalRevenue += revenue;
-              revenueByType[subType] = (revenueByType[subType] || 0) + revenue;
-
-              customers.push({
-                customerName: c.name || c.username,
-                subscriptionType: sub.type,
-                subscriptionName: sub.name,
-                screenName: screen.name,
-                accountEmail: acc.email,
-                months: months,
-                revenue: revenue,
-                expiryDate: c.expiryDate,
-                purchasedAt: c.purchasedAt || purchaseDate
-              });
+      realAccounts.forEach(acc => {
+        if (acc.isDemo) return;
+        (acc.screens || []).forEach(screen => {
+          (screen.customers || []).forEach(c => {
+            if (c.isDemo) return;
+            const orderRevenue = getProratedOrderValue(sub, c, startDate, endDate);
+            if (orderRevenue <= 0) return;
+            totalRevenue += orderRevenue;
+            revenueByType[subType] = (revenueByType[subType] || 0) + orderRevenue;
+            customers.push({
+              customerName: c.name || c.username,
+              subscriptionType: sub.type,
+              subscriptionName: sub.name,
+              screenName: screen.name,
+              accountEmail: acc.email,
+              months: Number(c.months) || (Number(c.days) > 0 ? 0 : 1),
+              revenue: orderRevenue,
+              expiryDate: c.expiryDate,
+              purchasedAt: c.purchasedAt || (c.expiryDate ? new Date(c.expiryDate) : null)
             });
-          }
+          });
         });
       });
     });
 
-    // Custom grants (manually-fulfilled, out-of-catalog subscriptions) count
-    // toward income the same way a regular customer purchase does — cost is
-    // a flat recurring amount for as long as it's active, revenue is what
-    // the customer was actually charged, counted only if the grant was made
-    // within the selected period.
     const customGrants = await customGrantsCollection.find({}).toArray();
     customGrants.forEach(g => {
-      const expiryDate = g.expiryDate ? new Date(g.expiryDate) : null;
-      if (expiryDate && expiryDate < now) return; // expired — no longer an active cost
+      if (g.isDemo) return;
+      const months = Number(g.months) || 0;
+      const days = Number(g.days) || 0;
+      const totalDays = months > 0 ? months * 30 : (days > 0 ? days : 30);
+      const grantStart = g.purchasedAt ? new Date(g.purchasedAt) : null;
+      const grantEnd = g.expiryDate ? new Date(g.expiryDate) : (grantStart ? new Date(grantStart) : null);
+      if (!grantStart || !grantEnd || Number.isNaN(grantStart.getTime()) || Number.isNaN(grantEnd.getTime())) {
+        return;
+      }
 
-      const cost = g.costPerMonth || 0;
-      totalCost += cost;
-      costByType['custom'] = (costByType['custom'] || 0) + cost;
+      const overlap = overlapDays(grantStart, grantEnd, startDate, endDate);
+      if (overlap <= 0) return;
 
-      const purchaseDate = g.purchasedAt ? new Date(g.purchasedAt) : null;
-      if (purchaseDate && (purchaseDate < startDate || purchaseDate > endDate)) return;
-
-      const revenue = (g.sellingPrice || 0) * (g.months || 1);
-      totalRevenue += revenue;
-      revenueByType['custom'] = (revenueByType['custom'] || 0) + revenue;
+      const cost = Number(g.costPerMonth) || 0;
+      const totalRevenueValue = Math.round((Number(g.sellingPrice) || 0) * (months > 0 ? months : (days > 0 ? (days / 30) : 1)));
+      const proratedCost = cost * (overlap / totalDays);
+      const proratedRevenue = totalRevenueValue * (overlap / totalDays);
+      totalCost += proratedCost;
+      totalRevenue += proratedRevenue;
+      costByType['custom'] = (costByType['custom'] || 0) + proratedCost;
+      revenueByType['custom'] = (revenueByType['custom'] || 0) + proratedRevenue;
 
       customers.push({
         customerName: g.name || g.username,
@@ -2946,10 +4891,10 @@ app.get('/api/income', requireAccess('income'), async (req, res) => {
         subscriptionName: g.subscriptionName + ' (custom grant)',
         screenName: 'N/A',
         accountEmail: g.email,
-        months: g.months || 1,
-        revenue: revenue,
+        months: months || (days > 0 ? 0 : 1),
+        revenue: proratedRevenue,
         expiryDate: g.expiryDate,
-        purchasedAt: g.purchasedAt || purchaseDate
+        purchasedAt: g.purchasedAt || grantStart
       });
     });
 
@@ -2974,7 +4919,8 @@ app.get('/api/income', requireAccess('income'), async (req, res) => {
       endDate: endDate.toISOString()
     });
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    console.error('[500]', (res.req && res.req.method) || 'REQ', (res.req && res.req.originalUrl) || '', err);
+    res.status(500).json({ error: 'Something went wrong' });
   }
 
 });
@@ -2999,7 +4945,8 @@ app.get('/api/managers', requireAdmin, async (req, res) => {
     const managers = await managersCollection.find({}).toArray();
     res.json(managers.map(sanitizeManager));
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    console.error('[500]', (res.req && res.req.method) || 'REQ', (res.req && res.req.originalUrl) || '', err);
+    res.status(500).json({ error: 'Something went wrong' });
   }
 });
 
@@ -3024,7 +4971,8 @@ app.post('/api/managers', requireAdmin, async (req, res) => {
     await managersCollection.insertOne(doc);
     res.json({ success: true, manager: sanitizeManager(doc) });
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    console.error('[500]', (res.req && res.req.method) || 'REQ', (res.req && res.req.originalUrl) || '', err);
+    res.status(500).json({ error: 'Something went wrong' });
   }
 });
 
@@ -3047,7 +4995,8 @@ app.put('/api/managers/:username', requireAdmin, async (req, res) => {
     const updated = await managersCollection.findOne({ _id: clean });
     res.json({ success: true, manager: sanitizeManager(updated) });
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    console.error('[500]', (res.req && res.req.method) || 'REQ', (res.req && res.req.originalUrl) || '', err);
+    res.status(500).json({ error: 'Something went wrong' });
   }
 });
 
@@ -3057,7 +5006,8 @@ app.delete('/api/managers/:username', requireAdmin, async (req, res) => {
     await managersCollection.deleteOne({ _id: clean });
     res.json({ success: true });
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    console.error('[500]', (res.req && res.req.method) || 'REQ', (res.req && res.req.originalUrl) || '', err);
+    res.status(500).json({ error: 'Something went wrong' });
   }
 });
 
@@ -3078,7 +5028,8 @@ app.post('/api/manager/login', async (req, res) => {
     }
     res.json({ success: true, token: signToken({ u: clean, r: 'manager' }) });
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    console.error('[500]', (res.req && res.req.method) || 'REQ', (res.req && res.req.originalUrl) || '', err);
+    res.status(500).json({ error: 'Something went wrong' });
   }
 });
 
@@ -3105,7 +5056,8 @@ app.get('/api/manager/me', async (req, res) => {
     }
     return res.status(401).json({ error: 'Admin or manager login required' });
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    console.error('[500]', (res.req && res.req.method) || 'REQ', (res.req && res.req.originalUrl) || '', err);
+    res.status(500).json({ error: 'Something went wrong' });
   }
 });
 
@@ -3138,23 +5090,33 @@ async function cleanupExpiredCustomers() {
     }).toArray();
 
     for (const sub of subsWithExpired) {
-      let touched = false;
       for (const acc of (sub.accounts || [])) {
         for (const screen of (acc.screens || [])) {
-          if (screen.needsPinReset) continue; // already flagged, nothing to do
+          if (screen.needsPinReset || !acc.id || !screen.id) continue;
           const hasUnhandledExpired = (screen.customers || []).some(c => {
             if (!c.expiryDate || c.expiryDate >= todayStr) return false;
             if (screen.pinResetAt && screen.pinResetAt.slice(0, 10) >= c.expiryDate) return false;
             return true;
           });
-          if (hasUnhandledExpired) {
-            screen.needsPinReset = true;
-            touched = true;
-          }
+          if (!hasUnhandledExpired) continue;
+
+          // Set one scalar field on this exact screen. The compare on the
+          // observed pinResetAt prevents this cleanup from re-flagging a
+          // screen an admin reset after this job read the document.
+          const screenMatch = {
+            id: screen.id,
+            needsPinReset: { $ne: true },
+            pinResetAt: screen.pinResetAt === undefined ? { $exists: false } : screen.pinResetAt
+          };
+          await subscriptionsCollection.updateOne(
+            {
+              _id: sub._id,
+              accounts: { $elemMatch: { id: acc.id, screens: { $elemMatch: screenMatch } } }
+            },
+            { $set: { 'accounts.$[acc].screens.$[scr].needsPinReset': true } },
+            { arrayFilters: [{ 'acc.id': acc.id }, { 'scr.id': screen.id }] }
+          );
         }
-      }
-      if (touched) {
-        await subscriptionsCollection.updateOne({ _id: sub._id }, { $set: { accounts: sub.accounts } });
       }
     }
 
@@ -3176,10 +5138,36 @@ async function cleanupExpiredCustomers() {
   }
 }
 
+// ─── TERMINAL ERROR BOUNDARY ─────────────────────────────────
+// Anything that arrives before a route runs — an oversized body, malformed
+// JSON, a parser failure — used to fall through to Express's built-in error
+// handler, which answers with an HTML page containing the full stack trace:
+// absolute paths, dependency file names, line numbers. A failed request must
+// never hand a caller a map of the server. The client gets a short message in
+// the same JSON shape every other endpoint uses; the detail goes to the log,
+// where it belongs.
+app.use((err, req, res, next) => {
+  const status = Number(err && (err.status || err.statusCode)) || 500;
+  const message =
+    status === 413 ? 'Request body too large' :
+    status === 415 ? 'Unsupported content type' :
+    status === 400 ? 'Malformed request' :
+    status === 404 ? 'Not found' :
+    'Something went wrong';
+  console.error('[error]', req.method, req.originalUrl, status, (err && err.message) || err);
+  if (res.headersSent) return next(err);
+  res.status(status).json({ error: message });
+});
+
+// Unmatched /api paths used to fall through to whatever serves non-API
+// routes and come back as 200 text/html — which reads as success to an API
+// client and hides typos and deleted endpoints. Answer them as a plain 404.
+app.use('/api', (req, res) => res.status(404).json({ error: 'Not found' }));
+
 // ─── SPA CATCH‑ALL MIDDLEWARE ──────────────────────────────
 // Serve index.html for any non-API route (e.g. /admin, /dashboard)
 app.use((req, res) => {
-    res.sendFile(path.join(__dirname, 'index.html'));
+    res.sendFile(path.join(STATIC_DIR, 'index.html'));
 });
 // ─── END SPA MIDDLEWARE ─────────────────────────────────────
 const PORT = process.env.PORT || 5000;
@@ -3187,6 +5175,7 @@ const PORT = process.env.PORT || 5000;
 
 connectDB()
   .then(() => seedData())
+  .then(() => purgeLegacyDefaultCredentials())
   .then(() => cleanupExpiredCustomers())
   .then(() => {
     app.listen(PORT, '0.0.0.0', () => {
