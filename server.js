@@ -5169,9 +5169,8 @@ app.use('/api', (req, res) => res.status(404).json({ error: 'Not found' }));
 app.use((req, res) => {
     res.sendFile(path.join(STATIC_DIR, 'index.html'));
 });
-// ─── END SPA MIDDLEWARE ─────────────────────────────────────
+// ─── END SPA MIDDLEWARE ──────────────────────────────────────
 const PORT = process.env.PORT || 5000;
-
 
 connectDB()
   .then(() => seedData())
@@ -5180,7 +5179,7 @@ connectDB()
   .then(() => {
     app.listen(PORT, '0.0.0.0', () => {
       console.log(`🚀 Server running on port ${PORT}`);
-      console.log(`📡 API URL: http://localhost:${PORT}/api`);
+      console.log(`🔗 API URL: http://localhost:${PORT}/api`);
     });
     // Re-check for expired subscriptions every hour.
     setInterval(cleanupExpiredCustomers, 60 * 60 * 1000);
@@ -5189,16 +5188,3 @@ connectDB()
     console.error('❌ Failed to connect to MongoDB:', err);
     process.exit(1);
   });
-  // Connect to DB first, THEN start the server
-connectDB().then(() => {
-  seedData(); // Optional: if you want to seed on startup
-  purgeLegacyDefaultCredentials(); // Optional
-  
-  const PORT = process.env.PORT || 3000;
-  app.listen(PORT, () => {
-    console.log(`✅ Server running on port ${PORT}`);
-  });
-}).catch(err => {
-  console.error('❌ Failed to connect to MongoDB:', err);
-  process.exit(1); // Exits and causes a 503 if DB fails
-});
