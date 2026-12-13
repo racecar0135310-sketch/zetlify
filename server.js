@@ -5189,3 +5189,16 @@ connectDB()
     console.error('❌ Failed to connect to MongoDB:', err);
     process.exit(1);
   });
+  // Connect to DB first, THEN start the server
+connectDB().then(() => {
+  seedData(); // Optional: if you want to seed on startup
+  purgeLegacyDefaultCredentials(); // Optional
+  
+  const PORT = process.env.PORT || 3000;
+  app.listen(PORT, () => {
+    console.log(`✅ Server running on port ${PORT}`);
+  });
+}).catch(err => {
+  console.error('❌ Failed to connect to MongoDB:', err);
+  process.exit(1); // Exits and causes a 503 if DB fails
+});
